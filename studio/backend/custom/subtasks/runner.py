@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# CUSTOM: part of Paul's studio-custom fork, not upstream Unsloth.
+
+"""Runs a sub-task as a real Studio chat.
+
+Flow for one sub-task:
+  1. record it (status queued) under its coordinator chat;
+  2. create an ordinary Studio chat for it (same project as the coordinator), titled "↳ <title>";
+  3. run the instructions through the helper engine (one at a time, budget, timeout, cancel);
+  4. save the instructions and the answer as that chat's first two messages, so you can open the
+     chat, read it, and keep chatting in it like any other;
+  5. update the record (done / failed / cancelled / timeout) and return it.
+
+Everything that touches Studio internals sits behind ``StudioBridge`` so it can be faked in tests
+and fixed in one place after an upstream change.
+"""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from dataclasses import dataclass
+from typing import Callable, Optional, Protocol
+
+from custom.agents.engine import HelperConfig, HelperEngine, HelperResult
+from custom.subtasks.store import SubtaskStore, now_ms
+
+SUBTASK_SYSTEM_PROMPT = (
+    "You are working on one sub-task handed to you by a coordinator. Do the sub-task fully and "
+    "carefully, using only the instructions and material provided. Finish with the complete result. "
+    "Do not ask questions back; if something essential is missing, say exactly what in one sentence "
+    "at the end."
+)
+
+TITLE_PREFIX = "↳ "
+
+
+class StudioBridge(Protocol):
+    def mint_key(self) -> tuple[str, Optional[int]]: ...
+    def revoke_key(self, key_id: Optional[int]) -> None: ...
+    def active_model(self, token: str) -> tuple[Optional[str], Optional[str]]: ...
+    def thread_project(self, thread_id: str) -> tuple[bool, Optional[str]]: ...
+    def create_chat(self, thread_id: str, title: str, model_id: str, gguf_variant: Optional[str],
+                    project_id: Optional[str], created_at: int) -> None: ...
+    def write_messages(self, thread_id: str, user_text: str, answer_text: str, reasoning: str,
+                       model: str, started_at: int, finished_at: int, source: dict) -> None: ...
+
+
+@dataclass
+class SubtaskSettings:
+    default_max_tokens: int = 4096
+    max_tokens_cap: int = 16384
+    timeout_s: float = 1800.0
+    queue_wait_s: float = 1800.0
+    thinking: bool = True
+
+
+class SubtaskRunner:
+    def __init__(
+        self,
+        store: SubtaskStore,
+        bridge: StudioBridge,
+        base_config: HelperConfig,
+        settings: Optional[SubtaskSettings] = None,
+        engine_factory: Optional[Callable[[HelperConfig, Callable[[], str], Callable[[], Optional[str]]], HelperEngine]] = None,
+    ):
+        self.store = store
+        self.bridge = bridge
+        self.base_config = base_config
+        self.settings = settings or SubtaskSettings()
+        self._engine_factory = engine_factory or (lambda cfg, tok, mod: HelperEngine(cfg, tok, mod))
+        self._cancels: dict[str, threading.Event] = {}
+        self._cancels_lock = threading.Lock()
+
+    # ------------------------------------------------------------------ public
+
+    def run(
+        self,
+        parent_thread_id: str,
+        title: str,
+        instructions: str,
+        *,
+        max_tokens: Optional[int] = None,
+        thinking: Optional[bool] = None,
+        cancel_event: Optional[threading.Event] = None,
+        on_created: Optional[Callable[[dict], None]] = None,
+    ) -> dict:
+        title = (title or "").strip()[:120] or "Sub-task"
+        instructions = (instructions or "").strip()
+        if not instructions:
+            raise ValueError("A sub-task needs instructions.")
+        exists, project_id = self.bridge.thread_project(parent_thread_id)
+        if not exists:
+            raise LookupError(f"Coordinator chat {parent_thread_id} does not exist.")
+
+        record = self.store.create(parent_thread_id, title, instructions)
+        sid = record["id"]
+        cancel = cancel_event or threading.Event()
+        with self._cancels_lock:
+            self._cancels[sid] = cancel
+        token, key_id = None, None
+        try:
+            token, key_id = self.bridge.mint_key()
+            model_id, variant = self.bridge.active_model(token)
+            if not model_id:
+                return self.store.update(sid, status = "failed", error = "No model is loaded in Studio.", finished_at = now_ms())
+
+            child_id = str(uuid.uuid4())
+            started = now_ms()
+            self.bridge.create_chat(child_id, TITLE_PREFIX + title, model_id, variant, project_id, started)
+            record = self.store.update(sid, child_thread_id = child_id, status = "running", model = model_id)
+            if on_created:
+                on_created(record)
+
+            cfg = HelperConfig(
+                base_url = self.base_config.base_url,
+                default_max_tokens = self.settings.default_max_tokens,
+                max_tokens_cap = self.settings.max_tokens_cap,
+                timeout_s = self.settings.timeout_s,
+                queue_wait_s = self.settings.queue_wait_s,
+                connect_timeout_s = self.base_config.connect_timeout_s,
+                log_dir = self.base_config.log_dir,
+                system_prompt = SUBTASK_SYSTEM_PROMPT,
+            )
+            engine = self._engine_factory(cfg, lambda: token, lambda: model_id)
+            result: HelperResult = engine.run(
+                instructions,
+                max_tokens = max_tokens,
+                thinking = self.settings.thinking if thinking is None else bool(thinking),
+                cancel_event = cancel,
+            )
+            finished = max(now_ms(), started + 1)
+            status = {"ok": "done", "truncated": "done", "error": "failed"}.get(result.status, result.status)
+            answer = result.text if result.ok else f"_Sub-task {status}: {result.error or 'no result'}_"
+            if result.status == "truncated":
+                answer += "\n\n_(Stopped at the token budget.)_"
+            self.bridge.write_messages(
+                child_id, instructions, answer, result.reasoning or "", result.model or model_id,
+                started, finished, {"subtaskId": sid, "parentThreadId": parent_thread_id},
+            )
+            return self.store.update(
+                sid,
+                status = status,
+                result = result.text if result.ok else None,
+                error = None if result.ok else result.error,
+                prompt_tokens = result.prompt_tokens,
+                completion_tokens = result.completion_tokens,
+                elapsed_s = result.elapsed_s,
+                transcript_path = result.transcript_path,
+                finished_at = finished,
+            )
+        except Exception as exc:  # noqa: BLE001 - recorded, then re-raised for the caller
+            self.store.update(sid, status = "failed", error = f"{type(exc).__name__}: {exc}", finished_at = now_ms())
+            raise
+        finally:
+            with self._cancels_lock:
+                self._cancels.pop(sid, None)
+            if key_id is not None:
+                self.bridge.revoke_key(key_id)
+
+    def cancel(self, subtask_id: str) -> bool:
+        with self._cancels_lock:
+            ev = self._cancels.get(subtask_id)
+        if ev is None:
+            return False
+        ev.set()
+        return True
+
+    def running_ids(self) -> list[str]:
+        with self._cancels_lock:
+            return list(self._cancels)

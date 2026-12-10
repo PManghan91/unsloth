@@ -102,6 +102,7 @@ class HelperResult:
     model: Optional[str] = None
     error: Optional[str] = None
     transcript_path: Optional[str] = None
+    reasoning: str = ""
 
     @property
     def ok(self) -> bool:
@@ -187,6 +188,7 @@ class HelperEngine:
         thinking: bool = False,
         cancel_event: Optional[threading.Event] = None,
         is_helper_request: bool = False,
+        system_prompt: Optional[str] = None,
     ) -> HelperResult:
         """Runs one helper to completion (or cancel/timeout) and returns its short result.
 
@@ -203,7 +205,7 @@ class HelperEngine:
             raise HelperBusy(f"Another helper is still running after {self.config.queue_wait_s:.0f}s.")
         _IN_HELPER.active = True
         try:
-            return self._run_locked(task, context, budget, thinking, cancel_event)
+            return self._run_locked(task, context, budget, thinking, cancel_event, system_prompt or self.config.system_prompt)
         finally:
             _IN_HELPER.active = False
             _RUN_LOCK.release()
@@ -214,12 +216,12 @@ class HelperEngine:
         value = self.config.default_max_tokens if not max_tokens else int(max_tokens)
         return max(16, min(value, self.config.max_tokens_cap))
 
-    def _run_locked(self, task, context, budget, thinking, cancel_event) -> HelperResult:
+    def _run_locked(self, task, context, budget, thinking, cancel_event, system_prompt) -> HelperResult:
         run_id = uuid.uuid4().hex[:12]
         started = time.monotonic()
         model = self._model() if self._model else None
         payload = {
-            "messages": build_messages(task, context, self.config.system_prompt),
+            "messages": build_messages(task, context, system_prompt),
             "max_tokens": budget,
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -241,6 +243,7 @@ class HelperEngine:
                 tr.status = "truncated" if tr.finish_reason == "length" else "ok"
             result.status = tr.status
             result.text = tr.answer.strip()
+            result.reasoning = tr.reasoning
             if result.ok and not result.text:
                 result.status, tr.status = "error", "error"
                 result.error = tr.error = "The helper returned an empty answer."

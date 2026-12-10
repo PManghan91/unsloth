@@ -2418,6 +2418,7 @@ app.include_router(scheduled_tasks_router, prefix = "/api/scheduled-tasks", tags
 app.include_router(personas_router, prefix = "/api/characters/personas", tags = ["characters"])
 app.include_router(character_chats_router, prefix = "/api/characters/chats", tags = ["characters"])
 app.include_router(characters_router, prefix = "/api/characters", tags = ["characters"])
+__import__("custom").mount_all(app)  # CUSTOM: studio-custom routes (/api/custom), see custom/README.md
 app.include_router(library_router, prefix = "/api/library", tags = ["library"])
 app.include_router(profile_stats_router, prefix = "/api/profile", tags = ["profile"])
 app.include_router(datasets_router, prefix = "/api/datasets", tags = ["datasets"])
