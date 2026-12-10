@@ -30,7 +30,7 @@ from custom import state
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-FEATURES = ["subtasks", "coordinator", "subtask-tools", "red-team"]
+FEATURES = ["subtasks", "coordinator", "subtask-tools", "red-team", "shared-folder"]
 
 
 def _runner(request: Request):
@@ -59,7 +59,10 @@ class ArmSwitch(BaseModel):
 
 @router.get("/health")
 def custom_health(current_subject: str = Depends(get_current_subject)):
-    return {"custom": True, "features": FEATURES}
+    from custom.shared_sandbox import shared_name
+
+    # shared_folder: the one tool folder every chat uses, or null when each chat has its own.
+    return {"custom": True, "features": FEATURES, "shared_folder": shared_name()}
 
 
 @router.post("/subtasks")

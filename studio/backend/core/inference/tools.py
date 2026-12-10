@@ -12011,6 +12011,9 @@ _ANON_KEY = "\x00_default"
 def _sandbox_name(session_id: str) -> str:
     """Directory name for an id; ids the filesystem cannot hold get a derived name, since one shared
     bucket would let API clients' chats delete each other's files."""
+    shared = __import__("custom").shared_sandbox_name(session_id)  # CUSTOM
+    if shared:  # CUSTOM
+        return shared  # CUSTOM
     if (
         _usable_session_id(session_id)
         and not session_id.startswith(_DERIVED_PREFIX)
@@ -12118,6 +12121,9 @@ def _claim_sandbox(workdir: str, session_id: str) -> bool:
 
 def _ensure_session_dir(root: str, session_id: str) -> str:
     """Create this id's sandbox and claim it, stepping aside on a collision."""
+    shared = __import__("custom").shared_sandbox_dir(root, session_id)  # CUSTOM
+    if shared:  # CUSTOM
+        return shared  # CUSTOM
     with _assign_lock:
         workdir = _session_dir(root, session_id)
         if not _contained_in_root(workdir, root):
@@ -12410,6 +12416,8 @@ def _migrate_one_legacy_session(root: str, name: str) -> None:
     """Bring one session up from the legacy root, without waiting for the rest."""
     if not is_owner_context():
         return
+    if __import__("custom").shared_sandbox_enabled():  # CUSTOM
+        return  # CUSTOM
     # Ask the legacy root, not the done flag or session dir: during a staged move neither root
     # holds the tree, and the root stays present for any move or failure.
     legacy_root = _legacy_sandbox_root()
@@ -12461,6 +12469,8 @@ def _migrate_legacy_sandbox(root: str) -> None:
     global _legacy_sandbox_migrated
     if not is_owner_context() or _legacy_sandbox_migrated:
         return
+    if __import__("custom").shared_sandbox_enabled():  # CUSTOM
+        return  # CUSTOM
     # Flagged only once done, or a concurrent call creates the destination.
     with _legacy_sandbox_lock:
         if _legacy_sandbox_migrated:
@@ -12885,6 +12895,8 @@ def remove_session_sandbox(session_id: str, delete_files: bool = False) -> bool:
     """Drops a deleted chat's sandbox, its only handle: empty folders always go; files need delete_files as they are the user's. Project workspaces are excluded."""
     if not session_id:
         return False
+    if __import__("custom").shared_sandbox_keeps(session_id):  # CUSTOM
+        return False  # CUSTOM
     # An offline project still owns its workspace; only a separately claimed chat sandbox may go.
     is_project = False
     if session_id.startswith(_PROJECT_SESSION_PREFIX):
@@ -12933,6 +12945,8 @@ def session_sandbox_has_files(session_id: str) -> bool:
     afterwards rather than leave a folder nothing can reach."""
     if not session_id:
         return False
+    if __import__("custom").shared_sandbox_keeps(session_id):  # CUSTOM
+        return False  # CUSTOM
     try:
         target = os.path.realpath(resolve_sandbox_workdir(session_id))
         if not os.path.isdir(target) or not _sandbox_is_ours(target):

@@ -27,13 +27,62 @@ def mount_all(app) -> None:
 
 
 def prepare_chat_payload(payload) -> None:
-    """Hook in routes/inference.py produce_openai_chat_completions: coordinator chats only."""
+    """Hook in routes/inference.py produce_openai_chat_completions: coordinator chats get their
+    tools and instructions; other chats with tools get one line saying where the shared folder is."""
+    coordinator = False
     try:
         from custom.coordinator.tools import prepare_chat_payload as prepare
 
-        prepare(payload)
+        coordinator = bool(prepare(payload))
     except Exception:  # noqa: BLE001
         _log.exception("studio-custom: coordinator prepare failed; request left unchanged")
+    if coordinator:
+        return
+    try:
+        from custom.coordinator.tools import _prepend_system
+        from custom.shared_sandbox import workspace_note
+
+        note = workspace_note(payload)
+        if note and getattr(payload, "messages", None):
+            _prepend_system(payload, note)
+    except Exception:  # noqa: BLE001
+        _log.exception("studio-custom: shared folder note failed; request left unchanged")
+
+
+# Shared tool folder (custom/shared_sandbox.py). Called from "# CUSTOM" lines in
+# core/inference/tools.py; each returns the upstream answer (None/False) if anything goes wrong.
+
+
+def shared_sandbox_name(session_id):
+    """Hook in tools._sandbox_name: the shared folder's name for a chat, or None for upstream's."""
+    try:
+        from custom.shared_sandbox import name_for
+
+        return name_for(session_id)
+    except Exception:  # noqa: BLE001
+        _log.exception("studio-custom: shared folder name failed; using one folder per chat")
+        return None
+
+
+def shared_sandbox_dir(root, session_id):
+    """Hook in tools._ensure_session_dir: create and return the shared folder, or None for upstream's."""
+    try:
+        from custom.shared_sandbox import ensure_dir
+
+        return ensure_dir(root, session_id)
+    except Exception:  # noqa: BLE001
+        _log.exception("studio-custom: shared folder setup failed; using one folder per chat")
+        return None
+
+
+def shared_sandbox_enabled() -> bool:
+    """Hooks in the legacy-folder move: skipped while every chat shares one folder."""
+    try:
+        from custom.shared_sandbox import enabled
+
+        return enabled()
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def select_tools(payload, tools):
@@ -56,3 +105,15 @@ def execute_tool(name, arguments, *, cancel_event = None, thread_id = None) -> s
     except Exception as exc:  # noqa: BLE001
         _log.exception("studio-custom: coordinator tool %s failed", name)
         return f"Error: {name} failed ({type(exc).__name__}: {exc})."
+
+
+def shared_sandbox_keeps(session_id) -> bool:
+    """Hooks in remove_session_sandbox / session_sandbox_has_files: True means "this chat's folder is
+    the shared one, so deleting the chat must not touch it". Fails closed: on any error, keep files."""
+    try:
+        from custom.shared_sandbox import name_for
+
+        return name_for(session_id) is not None
+    except Exception:  # noqa: BLE001
+        _log.exception("studio-custom: shared folder check failed; keeping the chat's files")
+        return True
