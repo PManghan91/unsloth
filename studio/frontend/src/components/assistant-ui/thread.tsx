@@ -480,6 +480,7 @@ import { downloadFile, isDownloadCancelled } from "@/lib/native-files";
 import { toast } from "@/lib/toast";
 import { Tick02Icon } from "@/lib/tick-icon";
 import { BrowserAgentMenuItem, BrowserAgentPill } from "@/features/browser/agent/lazy-composer-toggle";
+import { CoordinatorPill } from "@/features/custom"; // CUSTOM: studio-custom
 import { ComputerUseMenuItem, ComputerUsePill } from "@/features/computer-use/lazy-composer-toggle";
 import {
   BranchNextIcon,
@@ -6382,6 +6383,7 @@ const Composer: FC<{
         <CodeToolsToggle />
         <BrowserAgentPill glyph={(icon) => <PillGlyph>{icon}</PillGlyph>} />
         <ComputerUsePill glyph={(icon) => <PillGlyph>{icon}</PillGlyph>} />
+        <CoordinatorPill glyph={(icon) => <PillGlyph>{icon}</PillGlyph>} /> {/* CUSTOM: studio-custom */}
         <ImagesToggle />
         <KnowledgeBaseComposerButton side={effectiveMenuSide} />
         {mcpEnabledForChat ? (

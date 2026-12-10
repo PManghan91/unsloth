@@ -98,6 +98,7 @@ import {
 /* eslint-enable no-restricted-imports */
 import { SIDEBAR_SURFACE } from "@/lib/surface-registry";
 import { cn } from "@/lib/utils";
+import { customSidebarRow } from "@/features/custom"; // CUSTOM: studio-custom
 import { createNavigationNonce } from "@/lib/navigation-nonce";
 import { copyToClipboardFrom } from "@/lib/copy-to-clipboard";
 import { isTauri } from "@/lib/api-base";
@@ -5815,7 +5816,7 @@ export function AppSidebar() {
         : "[&:has(~.sidebar-row-action:focus-visible)]:pr-16",
     );
 
-    return (
+    return customSidebarRow(item, variant, openChatItem, ( // CUSTOM: studio-custom sub-task nesting
       <ContextMenu key={item.id}>
         <ContextMenuTrigger asChild>
           <SidebarMenuItem
@@ -6021,7 +6022,7 @@ export function AppSidebar() {
         </ContextMenuTrigger>
         {renderChatContextMenu(item)}
       </ContextMenu>
-    );
+    )); // CUSTOM
   }
 
   /** One folder row and the chats under it. `order` is the list it drags within: Projects for an

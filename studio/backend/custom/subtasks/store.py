@@ -39,7 +39,20 @@ CREATE TABLE IF NOT EXISTS subtasks (
 );
 CREATE INDEX IF NOT EXISTS subtasks_parent ON subtasks(parent_thread_id, created_at);
 CREATE INDEX IF NOT EXISTS subtasks_child ON subtasks(child_thread_id);
+CREATE TABLE IF NOT EXISTS coordinators (
+    thread_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS custom_flags (
+    name TEXT PRIMARY KEY,
+    value INTEGER,
+    updated_at INTEGER NOT NULL
+);
 """
+
+# Columns the sidebar needs; the result text stays out of the poll.
+_LINK_COLUMNS = "id, parent_thread_id, child_thread_id, title, status, error, created_at, finished_at"
 
 _COLUMNS = (
     "id", "parent_thread_id", "child_thread_id", "title", "instructions", "status", "result", "error",
@@ -146,5 +159,103 @@ class SubtaskStore:
             )
             conn.commit()
             return cur.rowcount
+        finally:
+            conn.close()
+
+    def list_recent(self, limit: int = 500) -> list[dict]:
+        """Newest sub-tasks first, without their results (the sidebar polls this)."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                f"SELECT {_LINK_COLUMNS} FROM subtasks ORDER BY created_at DESC, rowid DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+        finally:
+            conn.close()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------ coordinator switch
+
+    def set_coordinator(self, thread_id: str, enabled: bool) -> bool:
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT INTO coordinators (thread_id, enabled, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(thread_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
+                (thread_id, 1 if enabled else 0, now_ms()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return bool(enabled)
+
+    def is_coordinator(self, thread_id: Optional[str]) -> bool:
+        if not thread_id:
+            return False
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT enabled FROM coordinators WHERE thread_id = ?", (thread_id,)).fetchone()
+        finally:
+            conn.close()
+        return bool(row and row["enabled"])
+
+    def coordinators(self) -> list[str]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT thread_id FROM coordinators WHERE enabled = 1").fetchall()
+        finally:
+            conn.close()
+        return [r["thread_id"] for r in rows]
+
+    # "Arm": Coordinator switched on in a new chat that has no id yet. The next new chat's first
+    # message claims it. It lapses after ARM_TTL_MS so a forgotten switch can't catch a later chat.
+    ARM_TTL_MS = 10 * 60 * 1000
+
+    def set_armed(self, armed: bool) -> bool:
+        conn = self._connect()
+        try:
+            if armed:
+                conn.execute(
+                    "INSERT INTO custom_flags (name, value, updated_at) VALUES ('coordinator_armed', 1, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET value = 1, updated_at = excluded.updated_at",
+                    (now_ms(),),
+                )
+            else:
+                conn.execute("DELETE FROM custom_flags WHERE name = 'coordinator_armed'")
+            conn.commit()
+        finally:
+            conn.close()
+        return bool(armed)
+
+    def is_armed(self) -> bool:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT updated_at FROM custom_flags WHERE name = 'coordinator_armed' AND value = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        return bool(row) and now_ms() - int(row["updated_at"]) < self.ARM_TTL_MS
+
+    def claim_arm(self, thread_id: str) -> bool:
+        """Atomically: if armed (and not lapsed), disarm and switch this chat on."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "DELETE FROM custom_flags WHERE name = 'coordinator_armed' AND value = 1 AND updated_at > ?",
+                (now_ms() - self.ARM_TTL_MS,),
+            )
+            claimed = cur.rowcount > 0
+            if claimed:
+                conn.execute(
+                    "INSERT INTO coordinators (thread_id, enabled, updated_at) VALUES (?, 1, ?) "
+                    "ON CONFLICT(thread_id) DO UPDATE SET enabled = 1, updated_at = excluded.updated_at",
+                    (thread_id, now_ms()),
+                )
+            conn.commit()
+            return claimed
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()

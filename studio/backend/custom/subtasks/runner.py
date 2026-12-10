@@ -83,6 +83,7 @@ class SubtaskRunner:
         max_tokens: Optional[int] = None,
         thinking: Optional[bool] = None,
         cancel_event: Optional[threading.Event] = None,
+        parent_cancel: Optional[threading.Event] = None,
         on_created: Optional[Callable[[dict], None]] = None,
     ) -> dict:
         title = (title or "").strip()[:120] or "Sub-task"
@@ -98,6 +99,14 @@ class SubtaskRunner:
         cancel = cancel_event or threading.Event()
         with self._cancels_lock:
             self._cancels[sid] = cancel
+        # Stopping the coordinator's reply stops its sub-task; stopping the sub-task (sidebar) must
+        # NOT stop the coordinator, so the link only runs one way.
+        finished_ev = threading.Event()
+        if parent_cancel is not None:
+            threading.Thread(
+                target = _follow_cancel, args = (parent_cancel, cancel, finished_ev), daemon = True,
+                name = f"subtask-cancel-{sid}",
+            ).start()
         token, key_id = None, None
         try:
             token, key_id = self.bridge.mint_key()
@@ -153,6 +162,7 @@ class SubtaskRunner:
             self.store.update(sid, status = "failed", error = f"{type(exc).__name__}: {exc}", finished_at = now_ms())
             raise
         finally:
+            finished_ev.set()
             with self._cancels_lock:
                 self._cancels.pop(sid, None)
             if key_id is not None:
@@ -169,3 +179,13 @@ class SubtaskRunner:
     def running_ids(self) -> list[str]:
         with self._cancels_lock:
             return list(self._cancels)
+
+
+def _follow_cancel(parent: threading.Event, child: threading.Event, finished: threading.Event, poll_s: float = 0.25) -> None:
+    """Any object with is_set() works as the parent (Studio passes a threading.Event)."""
+    while True:
+        if parent.is_set():
+            child.set()
+            return
+        if finished.wait(poll_s):
+            return

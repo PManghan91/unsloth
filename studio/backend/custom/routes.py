@@ -3,18 +3,20 @@
 
 """/api/custom/... routes.
 
-GET  /api/custom/health                    -> {"custom": true, "features": [...]}
-POST /api/custom/subtasks                  -> run a sub-task chat under a coordinator chat (waits for it)
-GET  /api/custom/subtasks?parent_thread_id -> sub-tasks of a coordinator chat
-GET  /api/custom/subtasks/{id}             -> one sub-task
-POST /api/custom/subtasks/{id}/cancel      -> stop a running sub-task
+GET  /api/custom/health                     -> {"custom": true, "features": [...]}
+POST /api/custom/subtasks                   -> run a sub-task chat under a coordinator chat (waits for it)
+GET  /api/custom/subtasks?parent_thread_id  -> sub-tasks of a coordinator chat
+GET  /api/custom/subtasks/{id}              -> one sub-task
+POST /api/custom/subtasks/{id}/cancel       -> stop a running sub-task
+GET  /api/custom/coordinator/state          -> sidebar data: coordinator chats, recent sub-task links, armed
+GET  /api/custom/coordinator/{thread_id}    -> {"thread_id", "enabled"}
+PUT  /api/custom/coordinator/{thread_id}    -> switch Coordinator mode on/off for a chat
+PUT  /api/custom/coordinator-arm            -> switch it on for the next new chat (no id yet)
 """
 
 from __future__ import annotations
 
 import logging
-import threading
-from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -22,64 +24,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from auth.authentication import get_current_subject
 
-from custom.agents.engine import HelperConfig
-from custom.subtasks.runner import SubtaskRunner
-from custom.subtasks.store import SubtaskStore
+from custom import state
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-FEATURES = ["subtasks"]
-
-_stores: dict[str, SubtaskStore] = {}
-_stores_lock = threading.Lock()
-_runners: dict[str, SubtaskRunner] = {}
+FEATURES = ["subtasks", "coordinator"]
 
 
-def _store_for_current_account() -> SubtaskStore:
-    from utils.paths import studio_db_path  # noqa: PLC0415 - Studio internals, resolved per call
-
-    path = Path(studio_db_path()).parent / "studio_custom.db"
-    key = str(path)
-    with _stores_lock:
-        store = _stores.get(key)
-        if store is None:
-            store = _stores[key] = SubtaskStore(path)
-            try:
-                n = store.mark_interrupted()
-                if n:
-                    logger.info("studio-custom: marked %d interrupted sub-task(s) as failed", n)
-            except Exception:  # noqa: BLE001
-                logger.exception("studio-custom: could not open %s", path)
-        return store
-
-
-def _base_url(request: Request) -> str:
-    from utils.studio_tls import loopback_http_port  # noqa: PLC0415
-
-    state = request.app.state
-    port = loopback_http_port(state) or getattr(state, "server_port", None) or request.url.port or 8888
-    return f"http://127.0.0.1:{port}"
-
-
-def _runner(request: Request) -> SubtaskRunner:
-    from utils.account_context import current_account  # noqa: PLC0415
-
-    from custom.subtasks.studio_bridge import LiveStudioBridge  # noqa: PLC0415
-
-    account = current_account()
-    store = _store_for_current_account()
-    base = HelperConfig.from_env()
-    base.base_url = _base_url(request)
-    with _stores_lock:
-        runner = _runners.get(account.account_id)
-        if runner is None or runner.store is not store:
-            runner = SubtaskRunner(store, LiveStudioBridge(base.base_url, account), base)
-            _runners[account.account_id] = runner
-        else:
-            runner.base_config = base
-            runner.bridge = LiveStudioBridge(base.base_url, account)
-    return runner
+def _runner(request: Request):
+    return state.runner(request.app, request.url.port)
 
 
 class SubtaskCreate(BaseModel):
@@ -89,6 +43,11 @@ class SubtaskCreate(BaseModel):
     instructions: str = Field(min_length = 1)
     max_tokens: Optional[int] = Field(default = None, ge = 16, le = 65536)
     thinking: Optional[bool] = None
+
+
+class Switch(BaseModel):
+    model_config = ConfigDict(extra = "forbid")
+    enabled: bool
 
 
 @router.get("/health")
@@ -115,12 +74,12 @@ def create_subtask(payload: SubtaskCreate, request: Request, current_subject: st
 
 @router.get("/subtasks")
 def list_subtasks(parent_thread_id: str, current_subject: str = Depends(get_current_subject)):
-    return {"subtasks": _store_for_current_account().list_for_parent(parent_thread_id)}
+    return {"subtasks": state.store().list_for_parent(parent_thread_id)}
 
 
 @router.get("/subtasks/{subtask_id}")
 def get_subtask(subtask_id: str, current_subject: str = Depends(get_current_subject)):
-    row = _store_for_current_account().get(subtask_id)
+    row = state.store().get(subtask_id)
     if row is None:
         raise HTTPException(status_code = 404, detail = "No such sub-task.")
     return row
@@ -128,7 +87,30 @@ def get_subtask(subtask_id: str, current_subject: str = Depends(get_current_subj
 
 @router.post("/subtasks/{subtask_id}/cancel")
 def cancel_subtask(subtask_id: str, request: Request, current_subject: str = Depends(get_current_subject)):
+    if state.store().get(subtask_id) is None:
+        raise HTTPException(status_code = 404, detail = "No such sub-task.")
     return {"cancelled": _runner(request).cancel(subtask_id)}
+
+
+@router.get("/coordinator/state")
+def coordinator_state(current_subject: str = Depends(get_current_subject)):
+    st = state.store()
+    return {"coordinators": st.coordinators(), "subtasks": st.list_recent(), "armed": st.is_armed()}
+
+
+@router.put("/coordinator-arm")
+def arm_coordinator(payload: Switch, current_subject: str = Depends(get_current_subject)):
+    return {"armed": state.store().set_armed(payload.enabled)}
+
+
+@router.get("/coordinator/{thread_id}")
+def get_coordinator(thread_id: str, current_subject: str = Depends(get_current_subject)):
+    return {"thread_id": thread_id, "enabled": state.store().is_coordinator(thread_id)}
+
+
+@router.put("/coordinator/{thread_id}")
+def set_coordinator(thread_id: str, payload: Switch, current_subject: str = Depends(get_current_subject)):
+    return {"thread_id": thread_id, "enabled": state.store().set_coordinator(thread_id, payload.enabled)}
 
 
 def mount(app) -> None:
