@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // CUSTOM: studio-custom Coordinator mode: sub-task chats nested under their coordinator chat.
-import { Cancel01Icon, ShieldAlertIcon, ShieldCheckIcon, ShieldEllipsisIcon } from "@hugeicons/core-free-icons";
+import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
+  Cancel01Icon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  ShieldEllipsisIcon,
+} from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useEffect, useState, type ReactElement } from "react";
 
@@ -12,7 +19,7 @@ import type { SidebarItem } from "@/features/chat/hooks/use-chat-sidebar-items";
 import { cn } from "@/lib/utils";
 
 import type { SubtaskLink } from "./coordinator-api";
-import { ensureCoordinatorPolling, isActiveStatus, useCoordinatorStore } from "./coordinator-store";
+import { ensureCoordinatorPolling, isActiveStatus, isBusyLink, useCoordinatorStore } from "./coordinator-store";
 
 const SHOW_FIRST = 6;
 
@@ -71,6 +78,7 @@ export function CoordinatorRowGroup({
   const hidden = useCoordinatorStore((s) => item.type === "single" && item.id in s.parentOf);
   const links = useCoordinatorStore((s) => s.byParent[item.id]);
   const isCoordinator = useCoordinatorStore((s) => s.coordinators.has(item.id));
+  const collapsed = useCoordinatorStore((s) => s.collapsed.has(item.id));
   const [showAll, setShowAll] = useState(false);
 
   useEffect(() => {
@@ -82,9 +90,43 @@ export function CoordinatorRowGroup({
   if (visibleLinks.length === 0) return children;
   const shown = showAll ? visibleLinks : visibleLinks.slice(-SHOW_FIRST);
   const more = visibleLinks.length - shown.length;
+  const busy = visibleLinks.filter(isBusyLink).length;
+  const flagged = visibleLinks.filter((l) => l.review_status === "flagged").length;
+  const count = `${visibleLinks.length} sub-task${visibleLinks.length === 1 ? "" : "s"}`;
+  const summary = [count, busy ? `${busy} running` : null, flagged ? `${flagged} flagged` : null]
+    .filter(Boolean)
+    .join(" · ");
+  const fold = (
+    <SidebarMenuItem>
+      <button
+        type="button"
+        data-testid="custom-tree-toggle"
+        aria-expanded={!collapsed}
+        title={collapsed ? "Show this coordinator's sub-tasks" : "Hide this coordinator's sub-tasks"}
+        className={cn(
+          "flex h-[calc(22px*var(--ui-space-scale,1))] w-full cursor-pointer items-center gap-1 rounded-full text-left text-ui-12 text-nav-fg-muted hover:text-nav-fg",
+          variant === "project" ? "pl-[calc(46px*var(--ui-space-scale,1))]" : "pl-5",
+        )}
+        onClick={() => useCoordinatorStore.getState().toggleCollapsed(item.id)}
+      >
+        <HugeiconsIcon icon={collapsed ? ArrowRight01Icon : ArrowDown01Icon} className="size-3.5 shrink-0" strokeWidth={2} />
+        <span className="truncate">{summary}</span>
+        {busy ? <span aria-hidden className="ml-1 size-1.5 shrink-0 animate-pulse rounded-full bg-amber-400" /> : null}
+      </button>
+    </SidebarMenuItem>
+  );
+  if (collapsed) {
+    return (
+      <>
+        {children}
+        {fold}
+      </>
+    );
+  }
   return (
     <>
       {children}
+      {fold}
       {more > 0 ? (
         <SidebarMenuItem>
           <button

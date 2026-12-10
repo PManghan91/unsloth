@@ -34,12 +34,35 @@ interface CoordinatorStore {
   byParent: Readonly<Record<string, SubtaskLink[]>>;
   /** child chat id -> its coordinator chat id */
   parentOf: Readonly<Record<string, string>>;
+  /** Coordinator trees folded in the sidebar (kept in this browser). */
+  collapsed: ReadonlySet<string>;
+  toggleCollapsed: (threadId: string) => void;
   refresh: () => Promise<void>;
   setEnabled: (threadId: string | null, enabled: boolean) => Promise<void>;
   setRedTeam: (threadId: string | null, enabled: boolean) => Promise<void>;
   cancel: (subtaskId: string) => Promise<void>;
   /** Poll quickly for a while, e.g. after the first message of an armed new chat. */
   boost: () => void;
+}
+
+const COLLAPSED_KEY = "studio-custom:collapsed-coordinators";
+
+function loadCollapsed(): Set<string> {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(COLLAPSED_KEY) : null;
+    const ids: unknown = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsed(ids: ReadonlySet<string>) {
+  try {
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...ids].slice(-500)));
+  } catch {
+    // storage full or blocked: folding still works for this session
+  }
 }
 
 let boostUntil = 0;
@@ -54,6 +77,14 @@ export const useCoordinatorStore = create<CoordinatorStore>((set, get) => ({
   redTeamOff: new Set(),
   byParent: {},
   parentOf: {},
+  collapsed: loadCollapsed(),
+  toggleCollapsed(threadId) {
+    const next = new Set(get().collapsed);
+    if (next.has(threadId)) next.delete(threadId);
+    else next.add(threadId);
+    set({ collapsed: next });
+    saveCollapsed(next);
+  },
   async refresh() {
     let state;
     try {
