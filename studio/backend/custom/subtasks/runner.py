@@ -17,6 +17,7 @@ and fixed in one place after an upstream change.
 
 from __future__ import annotations
 
+import json
 import threading
 import uuid
 from dataclasses import dataclass
@@ -32,18 +33,48 @@ SUBTASK_SYSTEM_PROMPT = (
     "at the end."
 )
 
+SUBTASK_TOOLS_PROMPT = (
+    "You can use tools: web search (also reads a page when given its URL), Python, a terminal, file "
+    "editing and any connected MCP tools. Use them whenever they make the result more accurate or "
+    "complete, e.g. search instead of guessing current facts, run code instead of estimating. Your "
+    "files live in a workspace shared with the other sub-tasks of the same coordinator; nothing outside "
+    "it can be read or written, so do not try. There is no one to approve anything or answer questions."
+)
+
 TITLE_PREFIX = "↳ "
 
 
+def sandbox_session_for(parent_thread_id: str, project_id: Optional[str]) -> str:
+    """The coordinator chat's own tool workspace, as the chat page names it (sandbox-files.ts)."""
+    return f"project-{project_id}" if project_id else parent_thread_id
+
+
+def subtask_tool_fields(session_id: str) -> dict:
+    """Every built-in tool plus MCP, no approval prompts, inside the OS sandbox (as Studio's own
+    scheduled tasks run unattended). Deep research, browser and computer use need someone watching,
+    so they stay off."""
+    return {
+        "enable_tools": True,
+        "mcp_enabled": True,
+        "permission_mode": "off",
+        # With the X-Unsloth-Events header, "off" would still arm Studio's approval prompt for risky
+        # calls; nobody is watching a sub-task, so opt out (same as a scheduled task, which has no header).
+        "confirm_tool_calls": False,
+        "run_tools_locally": True,
+        "session_id": session_id,
+    }
+
+
 class StudioBridge(Protocol):
-    def mint_key(self) -> tuple[str, Optional[int]]: ...
+    def mint_key(self, tools: bool = False) -> tuple[str, Optional[int]]: ...
     def revoke_key(self, key_id: Optional[int]) -> None: ...
     def active_model(self, token: str) -> tuple[Optional[str], Optional[str]]: ...
     def thread_project(self, thread_id: str) -> tuple[bool, Optional[str]]: ...
     def create_chat(self, thread_id: str, title: str, model_id: str, gguf_variant: Optional[str],
                     project_id: Optional[str], created_at: int) -> None: ...
     def write_messages(self, thread_id: str, user_text: str, answer_text: str, reasoning: str,
-                       model: str, started_at: int, finished_at: int, source: dict) -> None: ...
+                       model: str, started_at: int, finished_at: int, source: dict,
+                       parts: Optional[list] = None) -> None: ...
 
 
 @dataclass
@@ -53,6 +84,7 @@ class SubtaskSettings:
     timeout_s: float = 1800.0
     queue_wait_s: float = 1800.0
     thinking: bool = True
+    tools: bool = True
 
 
 class SubtaskRunner:
@@ -109,7 +141,7 @@ class SubtaskRunner:
             ).start()
         token, key_id = None, None
         try:
-            token, key_id = self.bridge.mint_key()
+            token, key_id = self.bridge.mint_key(tools = self.settings.tools)
             model_id, variant = self.bridge.active_model(token)
             if not model_id:
                 return self.store.update(sid, status = "failed", error = "No model is loaded in Studio.", finished_at = now_ms())
@@ -129,23 +161,29 @@ class SubtaskRunner:
                 queue_wait_s = self.settings.queue_wait_s,
                 connect_timeout_s = self.base_config.connect_timeout_s,
                 log_dir = self.base_config.log_dir,
-                system_prompt = SUBTASK_SYSTEM_PROMPT,
+                system_prompt = SUBTASK_SYSTEM_PROMPT + ("\n\n" + SUBTASK_TOOLS_PROMPT if self.settings.tools else ""),
             )
+            extra = subtask_tool_fields(sandbox_session_for(parent_thread_id, project_id)) if self.settings.tools else None
             engine = self._engine_factory(cfg, lambda: token, lambda: model_id)
             result: HelperResult = engine.run(
                 instructions,
                 max_tokens = max_tokens,
                 thinking = self.settings.thinking if thinking is None else bool(thinking),
                 cancel_event = cancel,
+                request_extra = extra,
             )
             finished = max(now_ms(), started + 1)
             status = {"ok": "done", "truncated": "done", "error": "failed"}.get(result.status, result.status)
             answer = result.text if result.ok else f"_Sub-task {status}: {result.error or 'no result'}_"
             if result.status == "truncated":
                 answer += "\n\n_(Stopped at the token budget.)_"
+            parts = list(result.parts or [])
+            if not result.ok or result.status == "truncated" or not parts:
+                # Keep the tool calls that ran, then the status note / plain answer as the last part.
+                parts = [p for p in parts if p.get("type") == "tool-call"] + [{"type": "text", "text": answer}]
             self.bridge.write_messages(
                 child_id, instructions, answer, result.reasoning or "", result.model or model_id,
-                started, finished, {"subtaskId": sid, "parentThreadId": parent_thread_id},
+                started, finished, {"subtaskId": sid, "parentThreadId": parent_thread_id}, parts = parts,
             )
             return self.store.update(
                 sid,
@@ -156,6 +194,7 @@ class SubtaskRunner:
                 completion_tokens = result.completion_tokens,
                 elapsed_s = result.elapsed_s,
                 transcript_path = result.transcript_path,
+                tools_used = json.dumps(result.tools_used) if result.tools_used else None,
                 finished_at = finished,
             )
         except Exception as exc:  # noqa: BLE001 - recorded, then re-raised for the caller

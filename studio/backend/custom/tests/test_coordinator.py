@@ -182,7 +182,8 @@ class FakeRunner:
     def run(self, parent, title, instructions, parent_cancel = None):
         self.calls.append(dict(parent = parent, title = title, instructions = instructions, parent_cancel = parent_cancel))
         row = self.store.create(parent, title, instructions)
-        return self.store.update(row["id"], status = self.status, result = self.result, error = self.error, elapsed_s = 3.2)
+        return self.store.update(row["id"], status = self.status, result = self.result, error = self.error, elapsed_s = 3.2,
+                                 tools_used = '["web_search", "web_search", "python"]')
 
 
 def test_tools_refuse_outside_coordinator(store):
@@ -198,7 +199,7 @@ def test_start_list_read(store):
     out = coord.execute("start_subtask", {"title": "Draft", "instructions": "Write it"}, thread_id = "parent-1",
                         cancel_event = ev, store = store, runner_factory = lambda: runner)
     assert runner.calls[0]["parent_cancel"] is ev and runner.calls[0]["instructions"] == "Write it"
-    assert '"Draft": done in 3s' in out
+    assert '"Draft": done in 3s, tools used: web_search x2, python.' in out
     sid = store.list_for_parent("parent-1")[0]["id"]
     assert f"Call read_subtask with id={sid}, offset=6000" in out
     listing = coord.execute("list_subtasks", {}, thread_id = "parent-1", store = store)

@@ -103,6 +103,9 @@ class HelperResult:
     error: Optional[str] = None
     transcript_path: Optional[str] = None
     reasoning: str = ""
+    # With tools on: the answer as ordered parts (text / tool-call), and the tool names in call order.
+    parts: list = field(default_factory = list)
+    tools_used: list = field(default_factory = list)
 
     @property
     def ok(self) -> bool:
@@ -132,6 +135,55 @@ class _Transcript:
     error: Optional[str] = None
     finished: Optional[str] = None
     elapsed_s: float = 0.0
+    parts: list = field(default_factory = list)
+    tools_used: list = field(default_factory = list)
+    _pending_text: str = ""
+
+    def add_text(self, text: str) -> None:
+        self.answer += text
+        self._pending_text += text
+
+    def flush_text(self) -> None:
+        if self._pending_text:
+            if self._pending_text.strip():
+                self.parts.append({"type": "text", "text": self._pending_text})
+            self._pending_text = ""
+
+    def tool_event(self, event: dict) -> None:
+        kind = event.get("type")
+        call_id = str(event.get("tool_call_id") or "")
+        name = event.get("tool_name") or ""
+        existing = next((p for p in self.parts if p.get("type") == "tool-call" and p.get("toolCallId") == call_id), None)
+        if kind == "tool_start":
+            args = event.get("arguments") if isinstance(event.get("arguments"), dict) else {}
+            args_text = event.get("arguments_text") or (json.dumps(args, ensure_ascii = False) if args else "")
+            if existing is None:
+                self.flush_text()
+                self.parts.append({"type": "tool-call", "toolCallId": call_id or uuid.uuid4().hex, "toolName": name,
+                                   "args": args, "argsText": args_text})
+                self.tools_used.append(name)
+            else:
+                if args:
+                    existing.update(args = args, argsText = args_text)
+                if name:
+                    existing["toolName"] = name
+        elif kind == "tool_end" and existing is not None:
+            result = event.get("result")
+            text = result if isinstance(result, str) else json.dumps(result, ensure_ascii = False)
+            existing["result"] = text[:TOOL_RESULT_KEEP_CHARS]
+
+    def finish_parts(self) -> list:
+        self.flush_text()
+        texts = [p for p in self.parts if p.get("type") == "text"]
+        if texts:
+            texts[0]["text"] = texts[0]["text"].lstrip()
+            texts[-1]["text"] = texts[-1]["text"].rstrip()
+        return self.parts
+
+
+# Tool results kept in the sub-task chat (the model saw the full result).
+TOOL_RESULT_KEEP_CHARS = 50_000
+_TOOL_EVENTS = ("tool_start", "tool_end")
 
 
 # One helper at a time across the whole process.
@@ -189,6 +241,7 @@ class HelperEngine:
         cancel_event: Optional[threading.Event] = None,
         is_helper_request: bool = False,
         system_prompt: Optional[str] = None,
+        request_extra: Optional[dict] = None,
     ) -> HelperResult:
         """Runs one helper to completion (or cancel/timeout) and returns its short result.
 
@@ -205,7 +258,8 @@ class HelperEngine:
             raise HelperBusy(f"Another helper is still running after {self.config.queue_wait_s:.0f}s.")
         _IN_HELPER.active = True
         try:
-            return self._run_locked(task, context, budget, thinking, cancel_event, system_prompt or self.config.system_prompt)
+            return self._run_locked(task, context, budget, thinking, cancel_event, system_prompt or self.config.system_prompt,
+                                    request_extra)
         finally:
             _IN_HELPER.active = False
             _RUN_LOCK.release()
@@ -216,7 +270,7 @@ class HelperEngine:
         value = self.config.default_max_tokens if not max_tokens else int(max_tokens)
         return max(16, min(value, self.config.max_tokens_cap))
 
-    def _run_locked(self, task, context, budget, thinking, cancel_event, system_prompt) -> HelperResult:
+    def _run_locked(self, task, context, budget, thinking, cancel_event, system_prompt, request_extra = None) -> HelperResult:
         run_id = uuid.uuid4().hex[:12]
         started = time.monotonic()
         model = self._model() if self._model else None
@@ -229,6 +283,9 @@ class HelperEngine:
         }
         if model:
             payload["model"] = model
+        if request_extra:
+            # e.g. tools on for sub-tasks; the core fields above stay ours.
+            payload.update({k: v for k, v in request_extra.items() if k not in payload})
         tr = _Transcript(
             run_id = run_id,
             started = datetime.now(timezone.utc).isoformat(),
@@ -244,10 +301,13 @@ class HelperEngine:
             result.status = tr.status
             result.text = tr.answer.strip()
             result.reasoning = tr.reasoning
+            result.parts = tr.finish_parts()
+            result.tools_used = list(tr.tools_used)
             if result.ok and not result.text:
                 result.status, tr.status = "error", "error"
                 result.error = tr.error = "The helper returned an empty answer."
         except _Cancelled:
+            result.parts, result.tools_used = tr.finish_parts(), list(tr.tools_used)
             result.status = tr.status = "cancelled"
             result.error = tr.error = "Cancelled."
         except _TimedOut:
@@ -269,36 +329,79 @@ class HelperEngine:
         return result
 
     def _stream(self, payload, tr: _Transcript, started: float, cancel_event) -> None:
+        """Reads the stream on a worker thread so cancel and timeout act at once, even while a tool
+        runs for minutes without sending a frame. Closing the response disconnects, and Studio stops
+        a generation whose client has gone."""
         cfg = self.config
         deadline = started + cfg.timeout_s
         timeout = httpx.Timeout(cfg.timeout_s, connect = cfg.connect_timeout_s)
         if cancel_event is not None and cancel_event.is_set():
             raise _Cancelled()
         headers = {"Authorization": f"Bearer {self._token()}", HELPER_HEADER: "1", "X-Unsloth-Require-Text": "1"}
-        with httpx.Client(timeout = timeout, transport = self._transport, trust_env = False) as client:
-            with client.stream("POST", f"{cfg.base_url}/v1/chat/completions", json = payload, headers = headers) as resp:
-                if resp.status_code >= 400:
-                    resp.read()
-                    resp.raise_for_status()
-                for chunk in iter_sse_json(resp.iter_lines()):
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise _Cancelled()
-                    if time.monotonic() > deadline:
-                        raise _TimedOut()
-                    if chunk.get("usage"):
-                        tr.usage = chunk["usage"]
-                    if chunk.get("error"):
-                        raise ValueError(str(chunk["error"].get("message") if isinstance(chunk["error"], dict) else chunk["error"]))
-                    for choice in chunk.get("choices") or []:
-                        delta = choice.get("delta") or {}
-                        if delta.get("reasoning_content"):
-                            tr.reasoning += delta["reasoning_content"]
-                        if delta.get("content"):
-                            tr.answer += delta["content"]
-                        if choice.get("finish_reason"):
-                            tr.finish_reason = choice["finish_reason"]
-                if cancel_event is not None and cancel_event.is_set():
-                    raise _Cancelled()
+        if payload.get("enable_tools"):
+            # Tool start/end frames, so the sub-task chat can show its tool calls.
+            headers["X-Unsloth-Events"] = "1"
+        done = threading.Event()
+        abandon = threading.Event()
+        box: dict = {}
+
+        def read():
+            _IN_HELPER.active = True  # the depth-1 rule holds on the reading thread too
+            try:
+                with httpx.Client(timeout = timeout, transport = self._transport, trust_env = False) as client:
+                    with client.stream("POST", f"{cfg.base_url}/v1/chat/completions", json = payload, headers = headers) as resp:
+                        box["resp"] = resp
+                        if resp.status_code >= 400:
+                            resp.read()
+                            resp.raise_for_status()
+                        for chunk in iter_sse_json(resp.iter_lines()):
+                            if abandon.is_set():
+                                return
+                            self._apply_chunk(chunk, tr)
+            except BaseException as exc:  # noqa: BLE001 - handed to the waiting thread
+                box["error"] = exc
+            finally:
+                done.set()
+
+        worker = threading.Thread(target = read, daemon = True, name = "helper-stream")
+        worker.start()
+        reason = None
+        while not done.wait(0.2):
+            if cancel_event is not None and cancel_event.is_set():
+                reason = _Cancelled
+            elif time.monotonic() > deadline:
+                reason = _TimedOut
+            if reason is not None:
+                abandon.set()
+                resp = box.get("resp")
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise reason()
+        if cancel_event is not None and cancel_event.is_set():
+            raise _Cancelled()
+        if "error" in box:
+            raise box["error"]
+
+    @staticmethod
+    def _apply_chunk(chunk: dict, tr: _Transcript) -> None:
+        if chunk.get("type") in _TOOL_EVENTS:
+            tr.tool_event(chunk)
+            return
+        if chunk.get("usage"):
+            tr.usage = chunk["usage"]
+        if chunk.get("error"):
+            raise ValueError(str(chunk["error"].get("message") if isinstance(chunk["error"], dict) else chunk["error"]))
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if delta.get("reasoning_content"):
+                tr.reasoning += delta["reasoning_content"]
+            if delta.get("content"):
+                tr.add_text(delta["content"])
+            if choice.get("finish_reason"):
+                tr.finish_reason = choice["finish_reason"]
 
     def _write_transcript(self, tr: _Transcript) -> Optional[str]:
         if not self.config.log_dir:

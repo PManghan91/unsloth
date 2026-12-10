@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS subtasks (
     completion_tokens INTEGER DEFAULT 0,
     elapsed_s REAL DEFAULT 0,
     transcript_path TEXT,
+    tools_used TEXT,
     created_at INTEGER NOT NULL,
     finished_at INTEGER
 );
@@ -52,12 +53,16 @@ CREATE TABLE IF NOT EXISTS custom_flags (
 """
 
 # Columns the sidebar needs; the result text stays out of the poll.
-_LINK_COLUMNS = "id, parent_thread_id, child_thread_id, title, status, error, created_at, finished_at"
+_LINK_COLUMNS = "id, parent_thread_id, child_thread_id, title, status, error, tools_used, created_at, finished_at"
 
 _COLUMNS = (
     "id", "parent_thread_id", "child_thread_id", "title", "instructions", "status", "result", "error",
-    "model", "prompt_tokens", "completion_tokens", "elapsed_s", "transcript_path", "created_at", "finished_at",
+    "model", "prompt_tokens", "completion_tokens", "elapsed_s", "transcript_path", "tools_used", "created_at",
+    "finished_at",
 )
+
+# Columns added after a table was first created: (name, SQL type).
+_ADDED_COLUMNS = (("tools_used", "TEXT"),)
 
 
 def now_ms() -> int:
@@ -79,6 +84,10 @@ class SubtaskStore:
             with self._init_lock:
                 if not self._ready:
                     conn.executescript(_SCHEMA)
+                    have = {r["name"] for r in conn.execute("PRAGMA table_info(subtasks)")}
+                    for name, sql_type in _ADDED_COLUMNS:
+                        if name not in have:
+                            conn.execute(f"ALTER TABLE subtasks ADD COLUMN {name} {sql_type}")
                     conn.commit()
                     self._ready = True
         return conn

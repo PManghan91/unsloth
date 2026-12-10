@@ -36,6 +36,20 @@ const STATUS_DOT: Record<SubtaskLink["status"], string> = {
 
 export type Open = (item: SidebarItem) => void;
 
+function toolsSummary(toolsUsed: string | null): string {
+  if (!toolsUsed) return "";
+  let names: unknown;
+  try {
+    names = JSON.parse(toolsUsed);
+  } catch {
+    return "";
+  }
+  if (!Array.isArray(names)) return "";
+  const counts = new Map<string, number>();
+  for (const name of names) if (typeof name === "string") counts.set(name, (counts.get(name) ?? 0) + 1);
+  return [...counts].map(([name, n]) => (n > 1 ? `${name} ×${n}` : name)).join(", ");
+}
+
 export function CoordinatorRowGroup({
   item,
   variant,
@@ -110,6 +124,8 @@ function SubtaskRow({
   const active = isActiveStatus(link.status);
   const title = link.title.replace(/^↳\s*/, "");
   const label = `${title} (${STATUS_TEXT[link.status]})`;
+  const tools = toolsSummary(link.tools_used);
+  const tooltip = [label, link.error, tools ? `Tools: ${tools}` : null].filter(Boolean).join("\n");
   return (
     <SidebarMenuItem className="group/subtask-item relative">
       <SidebarMenuButton
@@ -117,7 +133,7 @@ function SubtaskRow({
         data-thread-id={childId}
         data-status={link.status}
         isActive={isActive}
-        title={link.error ? `${label}: ${link.error}` : label}
+        title={tooltip}
         aria-label={label}
         className={cn(
           "sidebar-nav-btn h-[calc(26px*var(--ui-space-scale,1))] cursor-pointer rounded-full py-0 pr-9 text-ui-13 leading-ui-18 tracking-nav",
