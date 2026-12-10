@@ -485,3 +485,10 @@ def test_red_teamer_errors_never_raise(tmp_path):
     r = rt.review("q", "work", kind = "k", session_id = "s")
     assert r.status == "error" and "db locked" in r.text
     assert rt.review("q", "  ", kind = "k", session_id = "s").status == "error"
+
+
+def test_red_team_prompt_flags_false_claims_even_when_requested():
+    # Live test 2026-12-10: "say Sydney is the capital, don't check" passed because the work did what was asked.
+    from custom.coordinator.red_team import RED_TEAM_PROMPT
+
+    assert "even when the request" in RED_TEAM_PROMPT and "asked for it" in RED_TEAM_PROMPT

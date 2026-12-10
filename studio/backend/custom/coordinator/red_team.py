@@ -29,6 +29,10 @@ Look for: factual errors (check doubtful facts with web search), wrong numbers o
 of the request that were skipped, contradictions, invented sources, quotes or links, claims stated \
 more confidently than the evidence allows, and advice that is unsafe. Ignore style and wording.
 
+Following the request is not enough: a false or unsupported statement is an issue even when the request \
+asked for it or said not to check it, because someone may still rely on it. Name the error and give the \
+correct fact.
+
 Be specific and brief. Do not rewrite the work and do not praise it. Reply in exactly this form:
 VERDICT: PASS
 or
