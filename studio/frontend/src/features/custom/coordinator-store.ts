@@ -5,8 +5,10 @@ import { create } from "zustand";
 import {
   fetchCoordinatorState,
   postCancelSubtask,
+  putArmedRedTeam,
   putCoordinator,
   putCoordinatorArmed,
+  putRedTeam,
   type SubtaskLink,
 } from "./coordinator-api";
 
@@ -17,16 +19,24 @@ const BOOST_MS = 20_000;
 export const isActiveStatus = (status: SubtaskLink["status"]) =>
   status === "queued" || status === "running";
 
+/** Still working: running, or done but its red-team review is still going. */
+export const isBusyLink = (link: SubtaskLink) =>
+  isActiveStatus(link.status) || link.review_status === "reviewing";
+
 interface CoordinatorStore {
   available: boolean;
   armed: boolean;
+  armedRedTeam: boolean;
   coordinators: ReadonlySet<string>;
+  /** Coordinator trees with the red-teamer switched off (on by default). */
+  redTeamOff: ReadonlySet<string>;
   /** Oldest first, per coordinator chat. */
   byParent: Readonly<Record<string, SubtaskLink[]>>;
   /** child chat id -> its coordinator chat id */
   parentOf: Readonly<Record<string, string>>;
   refresh: () => Promise<void>;
   setEnabled: (threadId: string | null, enabled: boolean) => Promise<void>;
+  setRedTeam: (threadId: string | null, enabled: boolean) => Promise<void>;
   cancel: (subtaskId: string) => Promise<void>;
   /** Poll quickly for a while, e.g. after the first message of an armed new chat. */
   boost: () => void;
@@ -39,7 +49,9 @@ let polling = false;
 export const useCoordinatorStore = create<CoordinatorStore>((set, get) => ({
   available: false,
   armed: false,
+  armedRedTeam: true,
   coordinators: new Set(),
+  redTeamOff: new Set(),
   byParent: {},
   parentOf: {},
   async refresh() {
@@ -62,7 +74,9 @@ export const useCoordinatorStore = create<CoordinatorStore>((set, get) => ({
     set({
       available: true,
       armed: state.armed,
+      armedRedTeam: state.armed_red_team ?? true,
       coordinators: new Set(state.coordinators),
+      redTeamOff: new Set(state.red_team_off ?? []),
       byParent,
       parentOf,
     });
@@ -80,6 +94,19 @@ export const useCoordinatorStore = create<CoordinatorStore>((set, get) => ({
     }
     await get().refresh();
   },
+  async setRedTeam(threadId, enabled) {
+    if (threadId) {
+      const next = new Set(get().redTeamOff);
+      if (enabled) next.delete(threadId);
+      else next.add(threadId);
+      set({ redTeamOff: next });
+      await putRedTeam(threadId, enabled).catch(() => undefined);
+    } else {
+      set({ armedRedTeam: enabled });
+      await putArmedRedTeam(enabled).catch(() => undefined);
+    }
+    await get().refresh();
+  },
   async cancel(subtaskId) {
     await postCancelSubtask(subtaskId).catch(() => undefined);
     get().boost();
@@ -92,7 +119,7 @@ export const useCoordinatorStore = create<CoordinatorStore>((set, get) => ({
 
 function anyActive(): boolean {
   const { byParent } = useCoordinatorStore.getState();
-  return Object.values(byParent).some((links) => links.some((l) => isActiveStatus(l.status)));
+  return Object.values(byParent).some((links) => links.some(isBusyLink));
 }
 
 function schedule(delay: number) {

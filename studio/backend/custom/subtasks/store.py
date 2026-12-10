@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS subtasks (
     elapsed_s REAL DEFAULT 0,
     transcript_path TEXT,
     tools_used TEXT,
+    review_status TEXT,
+    review_text TEXT,
     created_at INTEGER NOT NULL,
     finished_at INTEGER
 );
@@ -43,6 +45,7 @@ CREATE INDEX IF NOT EXISTS subtasks_child ON subtasks(child_thread_id);
 CREATE TABLE IF NOT EXISTS coordinators (
     thread_id TEXT PRIMARY KEY,
     enabled INTEGER NOT NULL,
+    red_team INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS custom_flags (
@@ -53,16 +56,28 @@ CREATE TABLE IF NOT EXISTS custom_flags (
 """
 
 # Columns the sidebar needs; the result text stays out of the poll.
-_LINK_COLUMNS = "id, parent_thread_id, child_thread_id, title, status, error, tools_used, created_at, finished_at"
+_LINK_COLUMNS = (
+    "id, parent_thread_id, child_thread_id, title, status, error, tools_used, review_status, review_text, "
+    "created_at, finished_at"
+)
 
 _COLUMNS = (
     "id", "parent_thread_id", "child_thread_id", "title", "instructions", "status", "result", "error",
-    "model", "prompt_tokens", "completion_tokens", "elapsed_s", "transcript_path", "tools_used", "created_at",
+    "model", "prompt_tokens", "completion_tokens", "elapsed_s", "transcript_path", "tools_used", "review_status",
+    "review_text", "created_at",
     "finished_at",
 )
 
 # Columns added after a table was first created: (name, SQL type).
-_ADDED_COLUMNS = (("tools_used", "TEXT"),)
+_ADDED_COLUMNS = (
+    ("subtasks", "tools_used", "TEXT"),
+    ("subtasks", "review_status", "TEXT"),
+    ("subtasks", "review_text", "TEXT"),
+    ("coordinators", "red_team", "INTEGER NOT NULL DEFAULT 1"),
+)
+
+# Red-team review of a sub-task's result (task 6).
+REVIEW_STATUSES = ("reviewing", "passed", "flagged", "error", "cancelled")
 
 
 def now_ms() -> int:
@@ -84,10 +99,10 @@ class SubtaskStore:
             with self._init_lock:
                 if not self._ready:
                     conn.executescript(_SCHEMA)
-                    have = {r["name"] for r in conn.execute("PRAGMA table_info(subtasks)")}
-                    for name, sql_type in _ADDED_COLUMNS:
+                    for table, name, sql_type in _ADDED_COLUMNS:
+                        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
                         if name not in have:
-                            conn.execute(f"ALTER TABLE subtasks ADD COLUMN {name} {sql_type}")
+                            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
                     conn.commit()
                     self._ready = True
         return conn
@@ -119,6 +134,8 @@ class SubtaskStore:
             raise ValueError(f"unknown subtask fields: {sorted(bad)}")
         if "status" in fields and fields["status"] not in STATUSES:
             raise ValueError(f"unknown status {fields['status']!r}")
+        if fields.get("review_status") is not None and fields["review_status"] not in REVIEW_STATUSES:
+            raise ValueError(f"unknown review status {fields['review_status']!r}")
         if fields:
             sets = ", ".join(f"{k} = :{k}" for k in fields)
             conn = self._connect()
@@ -256,10 +273,14 @@ class SubtaskStore:
             )
             claimed = cur.rowcount > 0
             if claimed:
+                row = conn.execute("SELECT value FROM custom_flags WHERE name = 'coordinator_armed_red_team'").fetchone()
+                red = 1 if row is None or row["value"] else 0
+                conn.execute("DELETE FROM custom_flags WHERE name = 'coordinator_armed_red_team'")
                 conn.execute(
-                    "INSERT INTO coordinators (thread_id, enabled, updated_at) VALUES (?, 1, ?) "
-                    "ON CONFLICT(thread_id) DO UPDATE SET enabled = 1, updated_at = excluded.updated_at",
-                    (thread_id, now_ms()),
+                    "INSERT INTO coordinators (thread_id, enabled, red_team, updated_at) VALUES (?, 1, ?, ?) "
+                    "ON CONFLICT(thread_id) DO UPDATE SET enabled = 1, red_team = excluded.red_team, "
+                    "updated_at = excluded.updated_at",
+                    (thread_id, red, now_ms()),
                 )
             conn.commit()
             return claimed
@@ -268,3 +289,59 @@ class SubtaskStore:
             raise
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------ red team (task 6)
+
+    def set_red_team(self, thread_id: str, enabled: bool) -> bool:
+        """Per coordinator tree. Creates the row (switch off) if the chat isn't a coordinator yet."""
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT INTO coordinators (thread_id, enabled, red_team, updated_at) VALUES (?, 0, ?, ?) "
+                "ON CONFLICT(thread_id) DO UPDATE SET red_team = excluded.red_team, updated_at = excluded.updated_at",
+                (thread_id, 1 if enabled else 0, now_ms()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return bool(enabled)
+
+    def red_team_on(self, thread_id: Optional[str]) -> bool:
+        """On by default: every coordinator tree gets a red-teamer unless switched off."""
+        if not thread_id:
+            return False
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT red_team FROM coordinators WHERE thread_id = ?", (thread_id,)).fetchone()
+        finally:
+            conn.close()
+        return True if row is None else bool(row["red_team"])
+
+    def red_team_off_list(self) -> list[str]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT thread_id FROM coordinators WHERE red_team = 0").fetchall()
+        finally:
+            conn.close()
+        return [r["thread_id"] for r in rows]
+
+    def set_armed_red_team(self, enabled: bool) -> bool:
+        conn = self._connect()
+        try:
+            conn.execute(
+                "INSERT INTO custom_flags (name, value, updated_at) VALUES ('coordinator_armed_red_team', ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (1 if enabled else 0, now_ms()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return bool(enabled)
+
+    def armed_red_team(self) -> bool:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT value FROM custom_flags WHERE name = 'coordinator_armed_red_team'").fetchone()
+        finally:
+            conn.close()
+        return True if row is None else bool(row["value"])

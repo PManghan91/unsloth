@@ -11,7 +11,8 @@ POST /api/custom/subtasks/{id}/cancel       -> stop a running sub-task
 GET  /api/custom/coordinator/state          -> sidebar data: coordinator chats, recent sub-task links, armed
 GET  /api/custom/coordinator/{thread_id}    -> {"thread_id", "enabled"}
 PUT  /api/custom/coordinator/{thread_id}    -> switch Coordinator mode on/off for a chat
-PUT  /api/custom/coordinator-arm            -> switch it on for the next new chat (no id yet)
+PUT  /api/custom/coordinator/{thread_id}/red-team -> switch the tree's red-teamer on/off (default on)
+PUT  /api/custom/coordinator-arm            -> switch it on for the next new chat (no id yet); {red_team} too
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from custom import state
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-FEATURES = ["subtasks", "coordinator"]
+FEATURES = ["subtasks", "coordinator", "subtask-tools", "red-team"]
 
 
 def _runner(request: Request):
@@ -48,6 +49,12 @@ class SubtaskCreate(BaseModel):
 class Switch(BaseModel):
     model_config = ConfigDict(extra = "forbid")
     enabled: bool
+
+
+class ArmSwitch(BaseModel):
+    model_config = ConfigDict(extra = "forbid")
+    enabled: Optional[bool] = None
+    red_team: Optional[bool] = None
 
 
 @router.get("/health")
@@ -95,17 +102,34 @@ def cancel_subtask(subtask_id: str, request: Request, current_subject: str = Dep
 @router.get("/coordinator/state")
 def coordinator_state(current_subject: str = Depends(get_current_subject)):
     st = state.store()
-    return {"coordinators": st.coordinators(), "subtasks": st.list_recent(), "armed": st.is_armed()}
+    return {
+        "coordinators": st.coordinators(),
+        "red_team_off": st.red_team_off_list(),
+        "subtasks": st.list_recent(),
+        "armed": st.is_armed(),
+        "armed_red_team": st.armed_red_team(),
+    }
 
 
 @router.put("/coordinator-arm")
-def arm_coordinator(payload: Switch, current_subject: str = Depends(get_current_subject)):
-    return {"armed": state.store().set_armed(payload.enabled)}
+def arm_coordinator(payload: ArmSwitch, current_subject: str = Depends(get_current_subject)):
+    st = state.store()
+    if payload.red_team is not None:
+        st.set_armed_red_team(payload.red_team)
+    if payload.enabled is not None:
+        st.set_armed(payload.enabled)
+    return {"armed": st.is_armed(), "red_team": st.armed_red_team()}
 
 
 @router.get("/coordinator/{thread_id}")
 def get_coordinator(thread_id: str, current_subject: str = Depends(get_current_subject)):
-    return {"thread_id": thread_id, "enabled": state.store().is_coordinator(thread_id)}
+    st = state.store()
+    return {"thread_id": thread_id, "enabled": st.is_coordinator(thread_id), "red_team": st.red_team_on(thread_id)}
+
+
+@router.put("/coordinator/{thread_id}/red-team")
+def set_red_team(thread_id: str, payload: Switch, current_subject: str = Depends(get_current_subject)):
+    return {"thread_id": thread_id, "red_team": state.store().set_red_team(thread_id, payload.enabled)}
 
 
 @router.put("/coordinator/{thread_id}")

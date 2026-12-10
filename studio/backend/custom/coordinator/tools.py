@@ -27,7 +27,9 @@ logger = logging.getLogger(__name__)
 START = "start_subtask"
 LIST = "list_subtasks"
 READ = "read_subtask"
-TOOL_NAMES = frozenset({START, LIST, READ})
+REVIEW = "review_draft"
+TOOL_NAMES = frozenset({START, LIST, READ, REVIEW})
+BASE_TOOL_NAMES = frozenset({START, LIST, READ})
 
 # Kept alongside ours: lets a long coordinator chat look back at its own trimmed turns.
 _KEEP_UPSTREAM = frozenset({"search_conversation"})
@@ -54,6 +56,27 @@ sub-task and say why.
 Rules: answer directly, without sub-tasks, only for questions about the plan or about results you already \
 have. Never summarise or shorten the user's material unless they ask; pass it on in full. If the user \
 stopped a sub-task, do not restart it unless they ask."""
+
+RED_TEAM_COORDINATOR_PROMPT = """\
+RED TEAM is on for this chat. A hidden red-teamer reviews every sub-task result before you see it; \
+its verdict comes with the result. If it reports real issues, start a corrected sub-task that says \
+exactly what to fix (at most 2 corrections per sub-task). If you judge a finding wrong, say why in your \
+final answer. Before your final answer, call review_draft with your complete draft answer, fix what it \
+finds, then give the final answer."""
+
+REVIEW_TOOL = {
+    "type": "function",
+    "function": {
+        "name": REVIEW,
+        "description": "Have the red-teamer check your complete draft final answer against the user's request "
+                       "before you give it. Returns PASS or a list of issues.",
+        "parameters": {
+            "type": "object",
+            "properties": {"draft": {"type": "string", "description": "Your complete draft final answer."}},
+            "required": ["draft"],
+        },
+    },
+}
 
 TOOLS: list[dict] = [
     {
@@ -184,20 +207,23 @@ def prepare_chat_payload(payload, store = None) -> bool:
         # External providers run their own tool loops; coordinator mode is for the local model.
         return False
     payload.enable_tools = True
-    payload.enabled_tools = sorted(TOOL_NAMES)
+    red = st.red_team_on(thread_id)
+    payload.enabled_tools = sorted(TOOL_NAMES if red else BASE_TOOL_NAMES)
     payload.deep_research_armed = False
     payload.mcp_enabled = False
-    _prepend_system(payload, COORDINATOR_PROMPT)
+    _prepend_system(payload, COORDINATOR_PROMPT + ("\n\n" + RED_TEAM_COORDINATOR_PROMPT if red else ""))
     _remember_user_text(thread_id, payload.messages)
     return True
 
 
 def select_tools(payload, tools: list[dict], store = None) -> list[dict]:
     """Coordinator chats get the coordinator tools only. Other chats: unchanged."""
-    if not is_coordinator_request(payload, store):
+    st = store or _store()
+    if not is_coordinator_request(payload, st):
         return tools
     kept = [t for t in tools if t.get("function", {}).get("name") in _KEEP_UPSTREAM]
-    return list(TOOLS) + kept
+    red = [REVIEW_TOOL] if st.red_team_on(getattr(payload, "thread_id", None)) else []
+    return list(TOOLS) + red + kept
 
 
 # ---------------------------------------------------------------------- tool side
@@ -226,6 +252,12 @@ def tools_summary(tools_used) -> str:
     return ", ".join(f"{n} x{c}" if c > 1 else n for n, c in counts.items())
 
 
+def _review_line(row: dict) -> str:
+    if row.get("review_status") == "passed":
+        return "Red-team review: PASS (no real issues found)."
+    return "Red-team review: ISSUES\n" + (row.get("review_text") or "")
+
+
 def _describe(row: dict) -> str:
     return f"{row['id']} | {row['title']} | {row['status']}"
 
@@ -238,11 +270,42 @@ def execute(
     thread_id: Optional[str] = None,
     store = None,
     runner_factory: Optional[Callable[[], Any]] = None,
+    red_teamer_factory: Optional[Callable[[], Any]] = None,
+    session_for: Optional[Callable[[str], str]] = None,
 ) -> str:
     arguments = arguments if isinstance(arguments, dict) else {}
     st = store or _store()
     if not thread_id or not st.is_coordinator(thread_id):
         return f"Error: {name} only works in a chat with Coordinator mode switched on."
+
+    def red_teamer():
+        nonlocal red_teamer_factory
+        if red_teamer_factory is None:
+            from custom import state  # noqa: PLC0415
+
+            red_teamer_factory = state.red_teamer
+        return red_teamer_factory()
+
+    def workspace() -> str:
+        if session_for is not None:
+            return session_for(thread_id)
+        from custom import state  # noqa: PLC0415
+
+        return state.workspace_for(thread_id)
+
+    if name == REVIEW:
+        if not st.red_team_on(thread_id):
+            return "Red team is switched off for this chat; give your final answer."
+        draft = str(arguments.get("draft") or "").strip()
+        if not draft:
+            return "Error: review_draft needs your complete draft answer."
+        with _last_user_lock:
+            request = _last_user_text.get(thread_id, "")
+        review = red_teamer().review(request, draft, kind = "the user's request to the coordinator",
+                                     session_id = workspace(), cancel_event = cancel_event)
+        return review.as_tool_text() + (
+            "\nFix the issues you agree with, then give your final answer." if review.status == "flagged" else
+            "\nGive your final answer now." if review.status == "passed" else "")
 
     if name == LIST:
         rows = st.list_for_parent(thread_id)
@@ -260,7 +323,10 @@ def execute(
             offset = 0
         if row["status"] != "done":
             return f"{_describe(row)}\n{row.get('error') or 'No result.'}"
-        return f"{_describe(row)}\n\n" + _cap(row.get("result") or "", RESULT_CHARS_READ, offset)
+        text = f"{_describe(row)}\n\n" + _cap(row.get("result") or "", RESULT_CHARS_READ, offset)
+        if offset == 0 and row.get("review_status") in ("passed", "flagged"):
+            text += "\n\n" + _review_line(row)
+        return text
 
     if name == START:
         title = str(arguments.get("title") or "Sub-task")
@@ -288,9 +354,16 @@ def execute(
         if used:
             head += f", tools used: {used}"
         if row["status"] == "done":
-            return head + ".\n\nResult:\n" + _cap(row.get("result") or "", RESULT_CHARS_INLINE).replace(
+            text = head + ".\n\nResult:\n" + _cap(row.get("result") or "", RESULT_CHARS_INLINE).replace(
                 "Call read_subtask with offset=", f"Call read_subtask with id={row['id']}, offset="
             )
+            if st.red_team_on(thread_id) and not (cancel_event is not None and cancel_event.is_set()):
+                st.update(row["id"], review_status = "reviewing")
+                review = red_teamer().review(instructions, row.get("result") or "", kind = "a sub-task's instructions",
+                                             session_id = workspace(), cancel_event = cancel_event)
+                st.update(row["id"], review_status = review.status, review_text = review.text or None)
+                text += "\n\n" + review.as_tool_text()
+            return text
         if row["status"] == "cancelled":
             if cancel_event is not None and cancel_event.is_set():
                 return head + ". Your reply was stopped by the user."

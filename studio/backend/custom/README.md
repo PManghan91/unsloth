@@ -19,6 +19,7 @@ Rules:
 | `routes.py` | `/api/custom/health`, `/api/custom/subtasks` (create, list, get, cancel), `/api/custom/coordinator/...` (switch, sidebar state, arm) | Phase 2, tasks 2-4 |
 | `state.py` | Per-account store and runner shared by the routes and the coordinator tools | Phase 2, tasks 3-4 |
 | `coordinator/tools.py` | Coordinator mode: rewrites a coordinator chat's request (only our tools + instruction), and runs `start_subtask` / `list_subtasks` / `read_subtask` | Phase 2, tasks 3-4 |
+| `coordinator/red_team.py` | Red-teamer: hidden adversarial review (web search only, no prompts) of each sub-task result and the coordinator's draft (`review_draft`); per-tree switch, on by default | Phase 2, task 6 |
 | `studio/frontend/src/features/custom/` | Coordinator pill in the composer; sub-task chats nested under their coordinator in the sidebar, with status and stop | Phase 2, tasks 3-4 |
 
 ## Hook lines in upstream files
@@ -30,7 +31,7 @@ Rules:
 | `studio/backend/routes/inference.py` | `tools = __import__("custom").select_tools(payload, tools)  # CUSTOM` in `_select_request_tools`, just before `delegated = _delegated_tool_names.get()` | Replaces the tool list for coordinator chats. |
 | `studio/backend/core/inference/tools.py` | `_ALWAYS_SAFE_TOOLS = _ALWAYS_SAFE_TOOLS \| __import__("custom").SAFE_TOOL_NAMES  # CUSTOM` after the set | Our tools never ask for approval (they only start/read our own chats). |
 | `studio/backend/core/inference/tools.py` | two lines in `execute_tool`, after the `update_memory` branch | Runs our tools. |
-| `studio/frontend/src/components/assistant-ui/thread.tsx` | import + `<CoordinatorPill .../>` after `<ComputerUsePill .../>` | The Coordinator pill. |
+| `studio/frontend/src/components/assistant-ui/thread.tsx` | import + `<CoordinatorPill .../>` and `<RedTeamPill .../>` after `<ComputerUsePill .../>` | The Coordinator and Red team pills. |
 | `studio/frontend/src/components/app-sidebar.tsx` | import + `return customSidebarRow(item, variant, openChatItem, (` ... `));` in `renderChatSidebarItem` | Nests sub-task chats under their coordinator. |
 
 Each hook calls a function that catches its own errors, so Studio behaves as upstream if ours breaks.
