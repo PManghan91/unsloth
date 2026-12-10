@@ -7056,6 +7056,7 @@ _ALWAYS_SAFE_TOOLS = frozenset(
         *MEDIA_CHAT_TOOLS,
     }
 )
+_ALWAYS_SAFE_TOOLS = _ALWAYS_SAFE_TOOLS | __import__("custom").SAFE_TOOL_NAMES  # CUSTOM: coordinator tools
 
 
 def never_needs_approval(name: str) -> bool:
@@ -15525,6 +15526,8 @@ def execute_tool(
     if name == "update_memory":
         from core.chat_memory import execute
         return execute(arguments, thread_id)
+    if name in __import__("custom").SAFE_TOOL_NAMES:  # CUSTOM: coordinator tools, see custom/README.md
+        return __import__("custom").execute_tool(name, arguments, cancel_event = cancel_event, thread_id = thread_id)  # CUSTOM
 
     if is_computer_tool(name):
         return execute_computer_tool(

@@ -16,13 +16,25 @@ Rules:
 | `subtasks/store.py` | Parent/child links for sub-task chats, in `studio_custom.db` next to the account's `studio.db` | Phase 2, task 2 |
 | `subtasks/runner.py` | Runs a sub-task as a real Studio chat (one at a time) and records the result | Phase 2, task 2 |
 | `subtasks/studio_bridge.py` | The only sub-task module that touches Studio internals (internal API keys, chat storage, model status) | Phase 2, task 2 |
-| `routes.py` | `/api/custom/health`, `/api/custom/subtasks` (create, list, get, cancel) | Phase 2, task 2 |
+| `routes.py` | `/api/custom/health`, `/api/custom/subtasks` (create, list, get, cancel), `/api/custom/coordinator/...` (switch, sidebar state, arm) | Phase 2, tasks 2-4 |
+| `state.py` | Per-account store and runner shared by the routes and the coordinator tools | Phase 2, tasks 3-4 |
+| `coordinator/tools.py` | Coordinator mode: rewrites a coordinator chat's request (only our tools + instruction), and runs `start_subtask` / `list_subtasks` / `read_subtask` | Phase 2, tasks 3-4 |
+| `studio/frontend/src/features/custom/` | Coordinator pill in the composer; sub-task chats nested under their coordinator in the sidebar, with status and stop | Phase 2, tasks 3-4 |
 
 ## Hook lines in upstream files
 
 | File | Line | Why |
 |---|---|---|
 | `studio/backend/main.py` | `__import__("custom").mount_all(app)  # CUSTOM` (after the scheduled-tasks router) | Mounts `/api/custom`. Failures are logged and skipped, so a broken custom feature never stops Studio starting. |
+| `studio/backend/routes/inference.py` | `__import__("custom").prepare_chat_payload(payload)  # CUSTOM` in `produce_openai_chat_completions`, after the developer-to-system loop | A coordinator chat's request gets only the coordinator tools and its instruction. |
+| `studio/backend/routes/inference.py` | `tools = __import__("custom").select_tools(payload, tools)  # CUSTOM` in `_select_request_tools`, just before `delegated = _delegated_tool_names.get()` | Replaces the tool list for coordinator chats. |
+| `studio/backend/core/inference/tools.py` | `_ALWAYS_SAFE_TOOLS = _ALWAYS_SAFE_TOOLS \| __import__("custom").SAFE_TOOL_NAMES  # CUSTOM` after the set | Our tools never ask for approval (they only start/read our own chats). |
+| `studio/backend/core/inference/tools.py` | two lines in `execute_tool`, after the `update_memory` branch | Runs our tools. |
+| `studio/frontend/src/components/assistant-ui/thread.tsx` | import + `<CoordinatorPill .../>` after `<ComputerUsePill .../>` | The Coordinator pill. |
+| `studio/frontend/src/components/app-sidebar.tsx` | import + `return customSidebarRow(item, variant, openChatItem, (` ... `));` in `renderChatSidebarItem` | Nests sub-task chats under their coordinator. |
+
+Each hook calls a function that catches its own errors, so Studio behaves as upstream if ours breaks.
+`custom/tests/test_coordinator.py` checks the backend hook lines are still in place after a rebase.
 
 ## Tests
 

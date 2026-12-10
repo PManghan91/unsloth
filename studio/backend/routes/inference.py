@@ -6856,6 +6856,7 @@ async def _select_request_tools(
         from state.tool_policy import get_tool_policy
         if get_tool_policy() is not False:
             tools = tools + [DEEP_RESEARCH_TOOL]
+    tools = __import__("custom").select_tools(payload, tools)  # CUSTOM: Coordinator mode, see custom/README.md
     delegated = _delegated_tool_names.get()
     if delegated is not None:
         tools = [tool for tool in tools if tool["function"]["name"] in delegated]
@@ -35491,6 +35492,7 @@ async def produce_openai_chat_completions(
     for _m in payload.messages:
         if _m.role == "developer":
             _m.role = "system"
+    __import__("custom").prepare_chat_payload(payload)  # CUSTOM: Coordinator mode, see custom/README.md
 
     if payload.logprobs:
         _raise_unsupported_openai_parameter(
