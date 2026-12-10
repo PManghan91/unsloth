@@ -12,6 +12,8 @@ export interface SubtaskLink {
   title: string;
   status: SubtaskStatus;
   error: string | null;
+  /** JSON list of tool names in call order, e.g. '["web_search","python"]'. */
+  tools_used: string | null;
   created_at: number;
   finished_at: number | null;
 }

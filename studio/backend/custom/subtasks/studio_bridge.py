@@ -34,7 +34,10 @@ class LiveStudioBridge:
 
     # -------------------------------------------------------------- keys (as core/inference/studio_tools_mcp.py)
 
-    def mint_key(self) -> tuple[str, Optional[int]]:
+    def mint_key(self, tools: bool = False) -> tuple[str, Optional[int]]:
+        """Inference-only unless the sub-task uses tools: Studio switches every server-side tool off
+        for inference-only keys (auth/authentication.py), so tools need a full internal key, as the
+        data-recipe workflow mints. Either way it lives 2 h at most and is revoked after the run."""
         from auth import storage
 
         record = storage.get_account_by_id(self.account.account_id)
@@ -48,7 +51,7 @@ class LiveStudioBridge:
             internal = True,
             expect_gen = getattr(self.account, "credential_gen", None),
             account_id = None if record.is_owner else record.account_id,
-            access = storage.API_KEY_ACCESS_INFERENCE,
+            access = storage.API_KEY_ACCESS_FULL if tools else storage.API_KEY_ACCESS_INFERENCE,
         )
         return token, (row or {}).get("id")
 
@@ -106,10 +109,12 @@ class LiveStudioBridge:
             }
         )
 
-    def write_messages(self, thread_id, user_text, answer_text, reasoning, model, started_at, finished_at, source) -> None:
+    def write_messages(self, thread_id, user_text, answer_text, reasoning, model, started_at, finished_at, source,
+                       parts = None) -> None:
         from storage import studio_db
 
         user_id, answer_id = str(uuid.uuid4()), str(uuid.uuid4())
+        body = list(parts) if parts else [{"type": "text", "text": answer_text}]
         parts = []
         metadata = {
             "customSubtask": source,
@@ -129,7 +134,7 @@ class LiveStudioBridge:
             parts.append({"type": "reasoning", "text": reasoning})
             seconds = max(0, round((finished_at - started_at) / 1000))
             metadata.update(reasoningDuration = seconds, reasoningDurations = [seconds])
-        parts.append({"type": "text", "text": answer_text})
+        parts.extend(body)
         studio_db.sync_chat_messages(
             thread_id,
             [

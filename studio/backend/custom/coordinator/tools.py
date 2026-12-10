@@ -42,8 +42,9 @@ You do not do the work yourself.
 
 How to work:
 1. Make a short plan: the sub-tasks needed, in order.
-2. Start them one at a time with start_subtask. A sub-task cannot see this chat, the user's files or \
-other sub-tasks, so its instructions must be complete on their own: the goal, the exact material it \
+2. Start them one at a time with start_subtask. Sub-tasks can search the web, read web pages, run Python \
+and a terminal, and create files in a workspace all sub-tasks of this chat share. A sub-task cannot see \
+this chat or other sub-tasks' answers, so its instructions must be complete on their own: the goal, the exact material it \
 needs (or include_user_message=true to pass the user's latest message word for word), earlier results it \
 builds on, and what the result should look like.
 3. Read each result and check it against the request. If one is wrong or incomplete, start a corrected \
@@ -211,6 +212,20 @@ def _cap(text: str, limit: int, offset: int = 0) -> str:
     return part
 
 
+def tools_summary(tools_used) -> str:
+    """'["web_search","web_search","python"]' -> 'web_search x2, python'."""
+    import json  # noqa: PLC0415
+
+    try:
+        names = json.loads(tools_used) if isinstance(tools_used, str) else list(tools_used or [])
+    except (TypeError, ValueError):
+        return ""
+    counts: dict[str, int] = {}
+    for n in names:
+        counts[n] = counts.get(n, 0) + 1
+    return ", ".join(f"{n} x{c}" if c > 1 else n for n, c in counts.items())
+
+
 def _describe(row: dict) -> str:
     return f"{row['id']} | {row['title']} | {row['status']}"
 
@@ -269,6 +284,9 @@ def execute(
         head = f"Sub-task {row['id']} \"{row['title']}\": {row['status']}"
         if row.get("elapsed_s"):
             head += f" in {row['elapsed_s']:.0f}s"
+        used = tools_summary(row.get("tools_used"))
+        if used:
+            head += f", tools used: {used}"
         if row["status"] == "done":
             return head + ".\n\nResult:\n" + _cap(row.get("result") or "", RESULT_CHARS_INLINE).replace(
                 "Call read_subtask with offset=", f"Call read_subtask with id={row['id']}, offset="

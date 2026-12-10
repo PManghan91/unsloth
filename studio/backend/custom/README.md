@@ -14,8 +14,8 @@ Rules:
 |---|---|---|
 | `agents/engine.py` | Helper engine: runs one throwaway helper chat against Studio's API with a token budget, timeout, depth limit, cancel and transcript | Phase 2, task 1 |
 | `subtasks/store.py` | Parent/child links for sub-task chats, in `studio_custom.db` next to the account's `studio.db` | Phase 2, task 2 |
-| `subtasks/runner.py` | Runs a sub-task as a real Studio chat (one at a time) and records the result | Phase 2, task 2 |
-| `subtasks/studio_bridge.py` | The only sub-task module that touches Studio internals (internal API keys, chat storage, model status) | Phase 2, task 2 |
+| `subtasks/runner.py` | Runs a sub-task as a real Studio chat (one at a time) and records the result. Since task 5 sub-tasks use every built-in tool + MCP, unattended (`permission_mode` off, no prompts, OS sandbox kept) in the coordinator's workspace; the chat shows their tool calls | Phase 2, tasks 2, 5 |
+| `subtasks/studio_bridge.py` | The only sub-task module that touches Studio internals (internal API keys, chat storage, model status). Tools need a full internal key: Studio turns tools off for inference-only keys | Phase 2, tasks 2, 5 |
 | `routes.py` | `/api/custom/health`, `/api/custom/subtasks` (create, list, get, cancel), `/api/custom/coordinator/...` (switch, sidebar state, arm) | Phase 2, tasks 2-4 |
 | `state.py` | Per-account store and runner shared by the routes and the coordinator tools | Phase 2, tasks 3-4 |
 | `coordinator/tools.py` | Coordinator mode: rewrites a coordinator chat's request (only our tools + instruction), and runs `start_subtask` / `list_subtasks` / `read_subtask` | Phase 2, tasks 3-4 |
