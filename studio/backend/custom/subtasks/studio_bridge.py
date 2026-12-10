@@ -18,6 +18,14 @@ logger = logging.getLogger(__name__)
 KEY_NAME = "studio-custom subtask"
 
 
+def pick_loaded_model(payload: dict) -> tuple[Optional[str], Optional[str]]:
+    """First loaded model from /api/inference/loaded-models: (id, quant)."""
+    for m in (payload or {}).get("data") or []:
+        if m.get("loaded", True) and m.get("id"):
+            return m["id"], m.get("quant") or None
+    return None, None
+
+
 class LiveStudioBridge:
     def __init__(self, base_url: str, account, key_lifetime_s: int = 2 * 60 * 60):
         self.base_url = base_url.rstrip("/")
@@ -56,16 +64,20 @@ class LiveStudioBridge:
 
     # -------------------------------------------------------------- model
 
+    # Every Studio URL this bridge (and the engine) calls with the inference-only key. Inference-only
+    # keys may only call routes in utils.keyless_api_access._INFERENCE_ROUTES; a unit test checks this.
+    CALLS = (("GET", "/api/inference/loaded-models"), ("POST", "/v1/chat/completions"))
+
     def active_model(self, token: str) -> tuple[Optional[str], Optional[str]]:
+        # Not /api/inference/status: inference-only keys get 403 there.
         r = httpx.get(
-            f"{self.base_url}/api/inference/status",
+            f"{self.base_url}/api/inference/loaded-models",
             headers = {"Authorization": f"Bearer {token}"},
             timeout = 15,
             trust_env = False,
         )
         r.raise_for_status()
-        data = r.json()
-        return data.get("active_model") or None, data.get("gguf_variant") or None
+        return pick_loaded_model(r.json())
 
     # -------------------------------------------------------------- chats
 
