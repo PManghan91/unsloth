@@ -10,7 +10,7 @@ import logging
 _log = logging.getLogger("studio_custom")
 
 # Coordinator tools: added to Studio's never-needs-approval set (they only start/read our own chats).
-SAFE_TOOL_NAMES = frozenset({"start_subtask", "list_subtasks", "read_subtask"})
+SAFE_TOOL_NAMES = frozenset({"start_subtask", "list_subtasks", "read_subtask", "review_draft"})
 
 
 def mount_all(app) -> None:

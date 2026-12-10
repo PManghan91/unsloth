@@ -14,14 +14,20 @@ export interface SubtaskLink {
   error: string | null;
   /** JSON list of tool names in call order, e.g. '["web_search","python"]'. */
   tools_used: string | null;
+  /** Red-team review of the result (task 6). */
+  review_status: "reviewing" | "passed" | "flagged" | "error" | "cancelled" | null;
+  review_text: string | null;
   created_at: number;
   finished_at: number | null;
 }
 
 export interface CoordinatorState {
   coordinators: string[];
+  /** Coordinator trees whose red-teamer is switched off (it is on by default). */
+  red_team_off?: string[];
   subtasks: SubtaskLink[];
   armed: boolean;
+  armed_red_team?: boolean;
 }
 
 async function ok<T>(response: Response): Promise<T> {
@@ -48,6 +54,19 @@ export async function putCoordinator(threadId: string, enabled: boolean): Promis
     json({ enabled }),
   );
   return (await ok<{ enabled: boolean }>(response)).enabled;
+}
+
+export async function putRedTeam(threadId: string, enabled: boolean): Promise<boolean> {
+  const response = await authFetch(
+    `/api/custom/coordinator/${encodeURIComponent(threadId)}/red-team`,
+    json({ enabled }),
+  );
+  return (await ok<{ red_team: boolean }>(response)).red_team;
+}
+
+export async function putArmedRedTeam(redTeam: boolean): Promise<boolean> {
+  const response = await authFetch("/api/custom/coordinator-arm", json({ red_team: redTeam }));
+  return (await ok<{ red_team: boolean }>(response)).red_team;
 }
 
 export async function putCoordinatorArmed(enabled: boolean): Promise<boolean> {

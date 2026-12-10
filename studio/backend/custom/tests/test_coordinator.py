@@ -106,9 +106,10 @@ def test_coordinator_chat_rewritten(store):
     p = payload()
     assert coord.prepare_chat_payload(p, store) is True
     assert p.enable_tools is True
-    assert p.enabled_tools == sorted(coord.TOOL_NAMES)
+    assert p.enabled_tools == sorted(coord.TOOL_NAMES)  # red team on by default: review_draft too
     assert p.deep_research_armed is False and p.mcp_enabled is False
-    assert p.messages[0].role == "system" and p.messages[0].content == coord.COORDINATOR_PROMPT
+    assert p.messages[0].role == "system"
+    assert p.messages[0].content == coord.COORDINATOR_PROMPT + "\n\n" + coord.RED_TEAM_COORDINATOR_PROMPT
     assert p.messages[1].content == "Write me a report"
 
 
@@ -151,12 +152,15 @@ def test_select_tools_only_ours(store):
     store.set_coordinator("parent-1", True)
     tools = [{"function": {"name": n}} for n in ("web_search", "python", "search_conversation", "deep_research")]
     names = [t["function"]["name"] for t in coord.select_tools(payload(), tools, store)]
+    assert names == ["start_subtask", "list_subtasks", "read_subtask", "review_draft", "search_conversation"]
+    store.set_red_team("parent-1", False)
+    names = [t["function"]["name"] for t in coord.select_tools(payload(), tools, store)]
     assert names == ["start_subtask", "list_subtasks", "read_subtask", "search_conversation"]
 
 
 def test_tool_schemas_are_valid():
-    assert {t["function"]["name"] for t in coord.TOOLS} == coord.TOOL_NAMES == custom.SAFE_TOOL_NAMES
-    for t in coord.TOOLS:
+    assert {t["function"]["name"] for t in coord.TOOLS + [coord.REVIEW_TOOL]} == coord.TOOL_NAMES == custom.SAFE_TOOL_NAMES
+    for t in coord.TOOLS + [coord.REVIEW_TOOL]:
         params = t["function"]["parameters"]
         assert params["type"] == "object"
         assert set(params.get("required", [])) <= set(params["properties"])
@@ -186,6 +190,24 @@ class FakeRunner:
                                  tools_used = '["web_search", "web_search", "python"]')
 
 
+class FakeRedTeamer:
+    def __init__(self, status = "passed", text = ""):
+        from custom.coordinator.red_team import Review
+
+        self.review_obj = Review(status, text, 1.0)
+        self.calls = []
+
+    def review(self, request, work, *, kind, session_id, cancel_event = None):
+        self.calls.append(dict(request = request, work = work, kind = kind, session_id = session_id, cancel = cancel_event))
+        return self.review_obj
+
+
+def ex(name, args, **kw):
+    kw.setdefault("red_teamer_factory", lambda: FakeRedTeamer())
+    kw.setdefault("session_for", lambda tid: f"ws-{tid}")
+    return coord.execute(name, args, **kw)
+
+
 def test_tools_refuse_outside_coordinator(store):
     out = coord.execute("list_subtasks", {}, thread_id = "plain", store = store)
     assert out.startswith("Error:") and "Coordinator mode" in out
@@ -196,7 +218,7 @@ def test_start_list_read(store):
     store.set_coordinator("parent-1", True)
     runner = FakeRunner(store, result = "x" * 7000)
     ev = threading.Event()
-    out = coord.execute("start_subtask", {"title": "Draft", "instructions": "Write it"}, thread_id = "parent-1",
+    out = ex("start_subtask", {"title": "Draft", "instructions": "Write it"}, thread_id = "parent-1",
                         cancel_event = ev, store = store, runner_factory = lambda: runner)
     assert runner.calls[0]["parent_cancel"] is ev and runner.calls[0]["instructions"] == "Write it"
     assert '"Draft": done in 3s, tools used: web_search x2, python.' in out
@@ -219,7 +241,7 @@ def test_include_user_message(store):
     store.set_coordinator("parent-1", True)
     coord.prepare_chat_payload(payload(messages = [Msg(role = "user", content = "FULL DOCUMENT TEXT")]), store)
     runner = FakeRunner(store)
-    coord.execute("start_subtask", {"title": "t", "instructions": "Proofread.", "include_user_message": True},
+    ex("start_subtask", {"title": "t", "instructions": "Proofread.", "include_user_message": True},
                   thread_id = "parent-1", store = store, runner_factory = lambda: runner)
     assert runner.calls[0]["instructions"].startswith("Proofread.")
     assert runner.calls[0]["instructions"].endswith("FULL DOCUMENT TEXT")
@@ -228,12 +250,12 @@ def test_include_user_message(store):
 def test_cancel_messages(store):
     store.set_coordinator("parent-1", True)
     runner = FakeRunner(store, status = "cancelled", result = None)
-    out = coord.execute("start_subtask", {"title": "t", "instructions": "i"}, thread_id = "parent-1",
+    out = ex("start_subtask", {"title": "t", "instructions": "i"}, thread_id = "parent-1",
                         cancel_event = threading.Event(), store = store, runner_factory = lambda: runner)
     assert "The user stopped this sub-task" in out
     ev = threading.Event()
     ev.set()
-    out = coord.execute("start_subtask", {"title": "t", "instructions": "i"}, thread_id = "parent-1",
+    out = ex("start_subtask", {"title": "t", "instructions": "i"}, thread_id = "parent-1",
                         cancel_event = ev, store = store, runner_factory = lambda: runner)
     assert "Your reply was stopped" in out
 
@@ -245,7 +267,7 @@ def test_runner_errors_become_text(store):
         def run(self, *a, **k):
             raise LookupError("Coordinator chat parent-1 does not exist.")
 
-    out = coord.execute("start_subtask", {"title": "t", "instructions": "i"}, thread_id = "parent-1",
+    out = ex("start_subtask", {"title": "t", "instructions": "i"}, thread_id = "parent-1",
                         store = store, runner_factory = Boom)
     assert out.startswith("Error: the sub-task could not run")
 
@@ -346,3 +368,120 @@ def test_no_name_clash_with_studio_tools():
     names = {t["function"]["name"] for t in ALL_TOOLS}
     assert not names & custom.SAFE_TOOL_NAMES
     assert all(is_always_safe_tool(n) for n in custom.SAFE_TOOL_NAMES)
+
+
+# ---------------------------------------------------------------- red team (task 6)
+
+
+def test_red_team_switch_defaults_on_and_follows_arm(store):
+    assert store.red_team_on("never-seen") is True
+    store.set_coordinator("c1", True)
+    assert store.red_team_on("c1") is True
+    store.set_red_team("c1", False)
+    assert store.red_team_on("c1") is False and store.red_team_off_list() == ["c1"]
+    assert store.is_coordinator("c1")  # red-team switch doesn't touch the coordinator switch
+    store.set_armed(True)
+    store.set_armed_red_team(False)
+    assert store.claim_arm("c2") and store.red_team_on("c2") is False
+    assert store.armed_red_team() is True  # the armed choice is used up with the claim
+
+
+def test_red_team_off_prompt_and_tools(store):
+    store.set_coordinator("parent-1", True)
+    store.set_red_team("parent-1", False)
+    p = payload()
+    coord.prepare_chat_payload(p, store)
+    assert p.enabled_tools == sorted(coord.BASE_TOOL_NAMES)
+    assert p.messages[0].content == coord.COORDINATOR_PROMPT
+
+
+def test_subtask_result_is_red_teamed(store):
+    store.set_coordinator("parent-1", True)
+    runner = FakeRunner(store, result = "Paris is the capital of Spain.")
+    rt = FakeRedTeamer("flagged", "- Paris is the capital of France, not Spain.")
+    out = ex("start_subtask", {"title": "Capital", "instructions": "Name Spain's capital."}, thread_id = "parent-1",
+             store = store, runner_factory = lambda: runner, red_teamer_factory = lambda: rt)
+    assert rt.calls[0]["request"] == "Name Spain's capital."
+    assert rt.calls[0]["work"] == "Paris is the capital of Spain."
+    assert rt.calls[0]["session_id"] == "ws-parent-1"
+    assert out.endswith("Red-team review: ISSUES\n- Paris is the capital of France, not Spain.")
+    row = store.list_for_parent("parent-1")[0]
+    assert row["review_status"] == "flagged" and "France" in row["review_text"]
+    assert store.list_recent()[0]["review_status"] == "flagged"  # the sidebar sees it
+    again = ex("read_subtask", {"id": row["id"]}, thread_id = "parent-1", store = store)
+    assert again.endswith("not Spain.")
+
+
+def test_no_review_when_red_team_off_or_not_done(store):
+    store.set_coordinator("parent-1", True)
+    rt = FakeRedTeamer()
+    ex("start_subtask", {"title": "t", "instructions": "i"}, thread_id = "parent-1", store = store,
+       runner_factory = lambda: FakeRunner(store, status = "failed", result = None, error = "boom"), red_teamer_factory = lambda: rt)
+    store.set_red_team("parent-1", False)
+    out = ex("start_subtask", {"title": "t", "instructions": "i"}, thread_id = "parent-1", store = store,
+             runner_factory = lambda: FakeRunner(store), red_teamer_factory = lambda: rt)
+    assert rt.calls == [] and "Red-team" not in out
+
+
+def test_review_draft(store):
+    store.set_coordinator("parent-1", True)
+    coord.prepare_chat_payload(payload(messages = [Msg(role = "user", content = "Plan my trip")]), store)
+    rt = FakeRedTeamer("passed")
+    out = ex("review_draft", {"draft": "Day 1: ..."}, thread_id = "parent-1", store = store, red_teamer_factory = lambda: rt)
+    assert rt.calls[0]["request"] == "Plan my trip" and rt.calls[0]["work"] == "Day 1: ..."
+    assert out.startswith("Red-team review: PASS")
+    assert ex("review_draft", {}, thread_id = "parent-1", store = store).startswith("Error:")
+    store.set_red_team("parent-1", False)
+    assert "switched off" in ex("review_draft", {"draft": "x"}, thread_id = "parent-1", store = store)
+
+
+@pytest.mark.parametrize("text, status", [
+    ("VERDICT: PASS", "passed"),
+    ("**VERDICT: ISSUES**\n- wrong year", "flagged"),
+    ("verdict : issues\n- a\n- b", "flagged"),
+    ("Looks fine to me.", "passed"),
+    ("- the total is wrong", "flagged"),
+])
+def test_parse_review(text, status):
+    from custom.coordinator.red_team import parse_review
+
+    assert parse_review(text)[0] == status
+
+
+def test_red_teamer_request(tmp_path):
+    """The reviewer runs with web search only, no prompts, in the workspace, and a full key."""
+    import httpx
+
+    from custom.agents.engine import HelperConfig, HelperEngine
+    from custom.coordinator.red_team import RED_TEAM_PROMPT, RedTeamer
+    from custom.tests.test_agents_engine import sse
+    from custom.tests.test_subtasks import FakeBridge
+
+    fake = FakeStudio(sse(*text_chunks("VERDICT: ISSUES\n- 2+2 is 4, not 5")))
+    bridge = FakeBridge()
+    base = HelperConfig(base_url = "http://studio.test", log_dir = tmp_path / "logs")
+    rt = RedTeamer(bridge, base, engine_factory = lambda cfg, tok, mod: HelperEngine(cfg, tok, mod, transport = httpx.MockTransport(fake)))
+    review = rt.review("Add 2 and 2.", "2+2=5", kind = "a sub-task's instructions", session_id = "ws-1")
+    assert review.status == "flagged" and "not 5" in review.text
+    import json as _json
+
+    body = _json.loads(fake.requests[-1].content)
+    assert body["messages"][0]["content"] == RED_TEAM_PROMPT
+    assert "2+2=5" in body["messages"][1]["content"] and "Add 2 and 2." in body["messages"][1]["content"]
+    assert body["enabled_tools"] == ["web_search"] and body["permission_mode"] == "off"
+    assert body["confirm_tool_calls"] is False and body["session_id"] == "ws-1"
+    assert bridge.tools_keys == [True] and bridge.revoked == [1]
+
+
+def test_red_teamer_errors_never_raise(tmp_path):
+    from custom.agents.engine import HelperConfig
+    from custom.coordinator.red_team import RedTeamer
+
+    class Broken:
+        def mint_key(self, tools = False):
+            raise RuntimeError("db locked")
+
+    rt = RedTeamer(Broken(), HelperConfig(base_url = "http://x", log_dir = tmp_path))
+    r = rt.review("q", "work", kind = "k", session_id = "s")
+    assert r.status == "error" and "db locked" in r.text
+    assert rt.review("q", "  ", kind = "k", session_id = "s").status == "error"

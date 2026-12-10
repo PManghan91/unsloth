@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // CUSTOM: studio-custom Coordinator mode: sub-task chats nested under their coordinator chat.
-import { Cancel01Icon } from "@hugeicons/core-free-icons";
+import { Cancel01Icon, ShieldAlertIcon, ShieldCheckIcon, ShieldEllipsisIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { useEffect, useState, type ReactElement } from "react";
 
@@ -15,6 +15,13 @@ import type { SubtaskLink } from "./coordinator-api";
 import { ensureCoordinatorPolling, isActiveStatus, useCoordinatorStore } from "./coordinator-store";
 
 const SHOW_FIRST = 6;
+
+const REVIEW_MARK: Record<string, { icon: typeof ShieldCheckIcon; className: string; text: string }> = {
+  reviewing: { icon: ShieldEllipsisIcon, className: "text-nav-fg-muted animate-pulse", text: "reviewing" },
+  passed: { icon: ShieldCheckIcon, className: "text-emerald-500", text: "passed" },
+  flagged: { icon: ShieldAlertIcon, className: "text-amber-500", text: "flagged issues" },
+  error: { icon: ShieldAlertIcon, className: "text-nav-fg-muted", text: "review could not run" },
+};
 
 const STATUS_TEXT: Record<SubtaskLink["status"], string> = {
   queued: "Waiting",
@@ -125,7 +132,15 @@ function SubtaskRow({
   const title = link.title.replace(/^↳\s*/, "");
   const label = `${title} (${STATUS_TEXT[link.status]})`;
   const tools = toolsSummary(link.tools_used);
-  const tooltip = [label, link.error, tools ? `Tools: ${tools}` : null].filter(Boolean).join("\n");
+  const review = REVIEW_MARK[link.review_status ?? ""];
+  const tooltip = [
+    label,
+    link.error,
+    tools ? `Tools: ${tools}` : null,
+    review ? `Red team: ${review.text}${link.review_text && link.review_status === "flagged" ? `\n${link.review_text}` : ""}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
   return (
     <SidebarMenuItem className="group/subtask-item relative">
       <SidebarMenuButton
@@ -153,6 +168,14 @@ function SubtaskRow({
       >
         <span aria-hidden className="shrink-0 text-nav-fg-muted">↳</span>
         <span className="truncate">{title}</span>
+        {review ? (
+          <HugeiconsIcon
+            icon={review.icon}
+            aria-hidden
+            strokeWidth={2}
+            className={cn("ml-auto size-3.5 shrink-0", review.className)}
+          />
+        ) : null}
       </SidebarMenuButton>
       <span
         aria-hidden

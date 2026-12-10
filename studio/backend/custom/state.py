@@ -89,3 +89,20 @@ def find_running(subtask_id: str) -> Optional[SubtaskRunner]:
         if subtask_id in r.running_ids():
             return r
     return None
+
+
+def workspace_for(thread_id: str) -> str:
+    """The coordinator chat's tool workspace (same rule as the chat page)."""
+    from storage import studio_db  # noqa: PLC0415
+
+    from custom.subtasks.runner import sandbox_session_for  # noqa: PLC0415
+
+    row = studio_db.get_chat_thread(thread_id) or {}
+    return sandbox_session_for(thread_id, row.get("projectId") or row.get("project_id"))
+
+
+def red_teamer(app = None):
+    from custom.coordinator.red_team import RedTeamer  # noqa: PLC0415
+
+    r = runner(app)
+    return RedTeamer(r.bridge, r.base_config)
