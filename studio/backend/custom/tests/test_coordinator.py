@@ -46,6 +46,13 @@ def store(tmp_path):
     return SubtaskStore(tmp_path / "custom.db")
 
 
+@pytest.fixture(autouse = True)
+def _audit_logs_in_tmp(tmp_path, monkeypatch):
+    monkeypatch.setenv("STUDIO_CUSTOM_AGENT_LOG_DIR", str(tmp_path / "agent-logs"))
+    monkeypatch.delenv("STUDIO_CUSTOM_MAX_CORRECTIONS", raising = False)
+    monkeypatch.delenv("STUDIO_CUSTOM_MAX_SUBTASKS_PER_TURN", raising = False)
+
+
 # ---------------------------------------------------------------- switch
 
 
@@ -197,8 +204,9 @@ class FakeRedTeamer:
         self.review_obj = Review(status, text, 1.0)
         self.calls = []
 
-    def review(self, request, work, *, kind, session_id, cancel_event = None):
-        self.calls.append(dict(request = request, work = work, kind = kind, session_id = session_id, cancel = cancel_event))
+    def review(self, request, work, *, kind, session_id, cancel_event = None, previous_findings = None):
+        self.calls.append(dict(request = request, work = work, kind = kind, session_id = session_id, cancel = cancel_event,
+                               previous = previous_findings))
         return self.review_obj
 
 
@@ -404,7 +412,7 @@ def test_subtask_result_is_red_teamed(store):
     assert rt.calls[0]["request"] == "Name Spain's capital."
     assert rt.calls[0]["work"] == "Paris is the capital of Spain."
     assert rt.calls[0]["session_id"] == "ws-parent-1"
-    assert out.endswith("Red-team review: ISSUES\n- Paris is the capital of France, not Spain.")
+    assert out.endswith("Red-team review: MAJOR ISSUES\n- Paris is the capital of France, not Spain.")
     row = store.list_for_parent("parent-1")[0]
     assert row["review_status"] == "flagged" and "France" in row["review_text"]
     assert store.list_recent()[0]["review_status"] == "flagged"  # the sidebar sees it
@@ -428,7 +436,8 @@ def test_review_draft(store):
     coord.prepare_chat_payload(payload(messages = [Msg(role = "user", content = "Plan my trip")]), store)
     rt = FakeRedTeamer("passed")
     out = ex("review_draft", {"draft": "Day 1: ..."}, thread_id = "parent-1", store = store, red_teamer_factory = lambda: rt)
-    assert rt.calls[0]["request"] == "Plan my trip" and rt.calls[0]["work"] == "Day 1: ..."
+    assert rt.calls[0]["request"].startswith("Plan my trip") and rt.calls[0]["work"] == "Day 1: ..."
+    assert "ran 0 sub-tasks" in rt.calls[0]["request"]
     assert out.startswith("Red-team review: PASS")
     assert ex("review_draft", {}, thread_id = "parent-1", store = store).startswith("Error:")
     store.set_red_team("parent-1", False)
@@ -492,3 +501,208 @@ def test_red_team_prompt_flags_false_claims_even_when_requested():
     from custom.coordinator.red_team import RED_TEAM_PROMPT
 
     assert "even when the request" in RED_TEAM_PROMPT and "asked for it" in RED_TEAM_PROMPT
+
+
+# ---------------------------------------------------------------- tightening (2026-12-11)
+# Live test: "use exactly one sub-task" ran three; every red-team review flagged nitpicks and each
+# full rewrite invented new errors.
+
+from custom.coordinator import turns  # noqa: E402
+from custom.coordinator.red_team import RE_REVIEW_NOTE, Review, parse_review, red_team_tool_fields, review_message  # noqa: E402
+
+
+@pytest.mark.parametrize("text, limit, no_corr", [
+    ("Use exactly one sub-task, titled 'Bread facts'", 1, False),
+    ("Start exactly one sub-task titled 'Planted error'. Do not correct or redo it.", 1, True),
+    ("use only 2 sub-tasks", 2, False),
+    ("Use a single sub-task for this", 1, False),
+    ("at most three subtasks please", 3, False),
+    ("Start one sub-task for the intro and one for the outro", None, False),
+    ("Write me a report", None, False),
+    ("no corrections needed", None, True),
+    ("exactly two sub-tasks, but only one sub-task may search", 1, False),
+])
+def test_user_limits(text, limit, no_corr):
+    assert turns.user_limits(text) == (limit, no_corr)
+
+
+def _start_turn(store, text):
+    store.set_coordinator("parent-1", True)
+    coord.prepare_chat_payload(payload(messages = [Msg(role = "user", content = text)]), store)
+
+
+def test_exactly_one_subtask_is_enforced(store):
+    _start_turn(store, "Use exactly one sub-task, titled 'Bread facts', then reply.")
+    runner = FakeRunner(store)
+    rt = FakeRedTeamer("flagged", "- [MAJOR] made-up custom")
+    first = ex("start_subtask", {"title": "Bread facts", "instructions": "three facts"}, thread_id = "parent-1",
+               store = store, runner_factory = lambda: runner, red_teamer_factory = lambda: rt)
+    sid = store.list_for_parent("parent-1")[0]["id"]
+    assert "MAJOR ISSUES" in first
+    again = ex("start_subtask", {"title": "Bread facts (corrected)", "instructions": "fix", "corrects": sid},
+               thread_id = "parent-1", store = store, runner_factory = lambda: runner, red_teamer_factory = lambda: rt)
+    other = ex("start_subtask", {"title": "More", "instructions": "x"}, thread_id = "parent-1",
+               store = store, runner_factory = lambda: runner, red_teamer_factory = lambda: rt)
+    assert again.startswith("Not started: the user asked for 1 sub-task") and "final answer" in again
+    assert other.startswith("Not started")
+    assert len(runner.calls) == 1 and len(store.list_for_parent("parent-1")) == 1
+
+
+def test_one_correction_per_subtask(store):
+    _start_turn(store, "Write me a report on bread")
+    runner = FakeRunner(store, result = "Fact A. Fact B (invented).")
+    rt = FakeRedTeamer("flagged", "- [MAJOR] Fact B is invented")
+    ex("start_subtask", {"title": "Facts", "instructions": "three facts"}, thread_id = "parent-1", store = store,
+       runner_factory = lambda: runner, red_teamer_factory = lambda: rt)
+    first_id = store.list_for_parent("parent-1")[0]["id"]
+    fix = ex("start_subtask", {"title": "Facts (fixed)", "instructions": "fix fact B", "corrects": first_id},
+             thread_id = "parent-1", store = store, runner_factory = lambda: runner, red_teamer_factory = lambda: rt)
+    assert fix.startswith("Sub-task ")
+    rows = store.list_for_parent("parent-1")
+    second = [r for r in rows if r["id"] != first_id][0]
+    assert second["corrects_id"] == first_id
+    # The correction carries the earlier result and review, and the keep-the-rest rule.
+    brief = runner.calls[1]["instructions"]
+    assert "Fact A. Fact B (invented)." in brief and "Fact B is invented" in brief
+    assert "word for word" in brief and "Do not add new facts, sources" in brief
+    # Its re-review checks the earlier findings only.
+    assert rt.calls[1]["previous"] == "- [MAJOR] Fact B is invented"
+    assert rt.calls[1]["work"] == "Fact A. Fact B (invented)."  # FakeRunner's result
+    # A second correction of either the original or the correction is refused.
+    for target in (first_id, second["id"]):
+        out = ex("start_subtask", {"title": "again", "instructions": "x", "corrects": target}, thread_id = "parent-1",
+                 store = store, runner_factory = lambda: runner, red_teamer_factory = lambda: rt)
+        assert out.startswith("Not started: sub-task") and "limit" in out
+    assert len(runner.calls) == 2
+    listed = ex("list_subtasks", {}, thread_id = "parent-1", store = store)
+    assert f"corrects {first_id}" in listed
+
+
+def test_correction_limit_from_env(store, monkeypatch):
+    monkeypatch.setenv("STUDIO_CUSTOM_MAX_CORRECTIONS", "0")
+    _start_turn(store, "Write me a report")
+    runner = FakeRunner(store)
+    ex("start_subtask", {"title": "A", "instructions": "a"}, thread_id = "parent-1", store = store,
+       runner_factory = lambda: runner)
+    sid = store.list_for_parent("parent-1")[0]["id"]
+    out = ex("start_subtask", {"title": "A2", "instructions": "a", "corrects": sid}, thread_id = "parent-1",
+             store = store, runner_factory = lambda: runner)
+    assert out.startswith("Not started") and len(runner.calls) == 1
+
+
+def test_no_corrections_when_user_says_so(store):
+    _start_turn(store, "Start a sub-task to write a sentence. Do not correct or redo it.")
+    runner = FakeRunner(store)
+    ex("start_subtask", {"title": "A", "instructions": "a"}, thread_id = "parent-1", store = store,
+       runner_factory = lambda: runner)
+    sid = store.list_for_parent("parent-1")[0]["id"]
+    out = ex("start_subtask", {"title": "A2", "instructions": "a", "corrects": sid}, thread_id = "parent-1",
+             store = store, runner_factory = lambda: runner)
+    assert out.startswith("Not started: the user said not to correct")
+
+
+def test_bad_corrects_id(store):
+    _start_turn(store, "go")
+    out = ex("start_subtask", {"title": "A", "instructions": "a", "corrects": "nope"}, thread_id = "parent-1",
+             store = store, runner_factory = lambda: FakeRunner(store))
+    assert out.startswith("Error: corrects must be")
+
+
+def test_per_turn_cap_and_new_turn_resets(store, monkeypatch):
+    monkeypatch.setenv("STUDIO_CUSTOM_MAX_SUBTASKS_PER_TURN", "2")
+    _start_turn(store, "go")
+    runner = FakeRunner(store)
+    outs = [ex("start_subtask", {"title": f"T{i}", "instructions": "x"}, thread_id = "parent-1", store = store,
+               runner_factory = lambda: runner) for i in range(3)]
+    assert outs[2].startswith("Not started: 2 sub-tasks already ran")
+    _start_turn(store, "next message")
+    out = ex("start_subtask", {"title": "T", "instructions": "x"}, thread_id = "parent-1", store = store,
+             runner_factory = lambda: runner)
+    assert out.startswith("Sub-task ")
+
+
+def test_review_draft_once_per_turn_and_sees_the_subtask_count(store):
+    _start_turn(store, "Use exactly one sub-task to get bread facts.")
+    runner = FakeRunner(store)
+    rt = FakeRedTeamer("passed")
+    ex("start_subtask", {"title": "Bread facts", "instructions": "x"}, thread_id = "parent-1", store = store,
+       runner_factory = lambda: runner, red_teamer_factory = lambda: rt)
+    ex("review_draft", {"draft": "d"}, thread_id = "parent-1", store = store, red_teamer_factory = lambda: rt)
+    second = ex("review_draft", {"draft": "d2"}, thread_id = "parent-1", store = store, red_teamer_factory = lambda: rt)
+    assert "already reviewed" in second
+    req = rt.calls[-1]["request"]
+    assert "ran 1 sub-task for this request: 'Bread facts'" in req and "The user asked for 1" in req
+    assert len([c for c in rt.calls if c["work"].startswith("d")]) == 1
+
+
+def test_minor_only_review_passes_with_notes(store):
+    _start_turn(store, "go")
+    runner = FakeRunner(store)
+    status, notes = parse_review("VERDICT: ISSUES\n- [MINOR] date stated too firmly")
+    rt = FakeRedTeamer(status, notes)
+    out = ex("start_subtask", {"title": "A", "instructions": "a"}, thread_id = "parent-1", store = store,
+             runner_factory = lambda: runner, red_teamer_factory = lambda: rt)
+    assert "PASS with minor notes" in out and "do not start a sub-task" in out
+    assert store.list_for_parent("parent-1")[0]["review_status"] == "passed"
+
+
+@pytest.mark.parametrize("text, status, kept", [
+    ("VERDICT: ISSUES\n- [MINOR] a\n- [MINOR] b", "passed", 2),
+    ("VERDICT: ISSUES\n- [MINOR] a\n- [MAJOR] b", "flagged", 2),
+    ("VERDICT: PASS\n- [MAJOR] invented citation", "flagged", 1),
+    ("VERDICT: ISSUES\n- untagged issue", "flagged", 1),
+    ("VERDICT: PASS", "passed", 0),
+    ("VERDICT: ISSUES\n" + "\n".join(f"- [MAJOR] {i}" for i in range(9)), "flagged", 5),
+])
+def test_parse_review_severity(text, status, kept):
+    got_status, findings = parse_review(text)
+    assert got_status == status
+    assert len([ln for ln in findings.splitlines() if ln.startswith("-")]) == kept
+
+
+def test_major_listed_before_minor():
+    _, findings = parse_review("VERDICT: ISSUES\n- [MINOR] small\n- [MAJOR] big")
+    assert findings.splitlines()[0] == "- [MAJOR] big"
+
+
+def test_re_review_message_and_limits():
+    msg = review_message("req", "work", "a sub-task's instructions", previous_findings = "- [MAJOR] x")
+    assert "- [MAJOR] x" in msg and "Do not raise new [MINOR] points" in msg
+    assert "corrected version" not in review_message("req", "work", "k")
+    assert RE_REVIEW_NOTE.count("{findings}") == 1
+    assert red_team_tool_fields("s")["max_tool_calls_per_message"] == 4
+
+
+def test_review_tool_text():
+    assert Review("passed", "").as_tool_text().startswith("Red-team review: PASS (no real issues")
+    assert "minor notes" in Review("passed", "- [MINOR] n").as_tool_text()
+    assert Review("flagged", "- [MAJOR] m").as_tool_text().startswith("Red-team review: MAJOR ISSUES")
+
+
+def test_audit_log_written(store, tmp_path):
+    _start_turn(store, "go")
+    ex("list_subtasks", {}, thread_id = "parent-1", store = store)
+    logs = list((tmp_path / "agent-logs").rglob("coordinator-parent-1.jsonl"))
+    assert logs
+    import json as _json
+    line = _json.loads(logs[0].read_text(encoding = "utf-8").splitlines()[-1])
+    assert line["tool"] == "list_subtasks" and line["result_head"].startswith("No sub-tasks")
+
+
+def test_prompts_put_the_users_limits_first():
+    assert "the user's own limits come first" in coord.COORDINATOR_PROMPT
+    assert "never" in coord.RED_TEAM_COORDINATOR_PROMPT and "minor notes" in coord.RED_TEAM_COORDINATOR_PROMPT
+    assert "at most 2 corrections" not in coord.RED_TEAM_COORDINATOR_PROMPT
+    props = coord.TOOLS[0]["function"]["parameters"]["properties"]
+    assert "corrects" in props
+
+
+def test_red_team_fields_parse_as_studio_request():
+    try:
+        from models.inference import ChatCompletionRequest
+    except Exception as exc:  # Studio's backend deps not installed here
+        pytest.skip(f"Studio backend not importable: {exc}")
+    req = ChatCompletionRequest(messages = [{"role": "user", "content": "x"}], stream = True,
+                                **red_team_tool_fields("thread-1"))
+    assert req.max_tool_calls_per_message == 4 and req.enabled_tools == ["web_search"]
+    assert req.permission_mode == "off" and req.confirm_tool_calls is False

@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS subtasks (
     tools_used TEXT,
     review_status TEXT,
     review_text TEXT,
+    corrects_id TEXT,
     created_at INTEGER NOT NULL,
     finished_at INTEGER
 );
@@ -58,13 +59,13 @@ CREATE TABLE IF NOT EXISTS custom_flags (
 # Columns the sidebar needs; the result text stays out of the poll.
 _LINK_COLUMNS = (
     "id, parent_thread_id, child_thread_id, title, status, error, tools_used, review_status, review_text, "
-    "created_at, finished_at"
+    "corrects_id, created_at, finished_at"
 )
 
 _COLUMNS = (
     "id", "parent_thread_id", "child_thread_id", "title", "instructions", "status", "result", "error",
     "model", "prompt_tokens", "completion_tokens", "elapsed_s", "transcript_path", "tools_used", "review_status",
-    "review_text", "created_at",
+    "review_text", "corrects_id", "created_at",
     "finished_at",
 )
 
@@ -73,6 +74,7 @@ _ADDED_COLUMNS = (
     ("subtasks", "tools_used", "TEXT"),
     ("subtasks", "review_status", "TEXT"),
     ("subtasks", "review_text", "TEXT"),
+    ("subtasks", "corrects_id", "TEXT"),  # the sub-task this one redoes (coordinator correction)
     ("coordinators", "red_team", "INTEGER NOT NULL DEFAULT 1"),
 )
 

@@ -179,7 +179,12 @@ function SubtaskRow({
     label,
     link.error,
     tools ? `Tools: ${tools}` : null,
-    review ? `Red team: ${review.text}${link.review_text && link.review_status === "flagged" ? `\n${link.review_text}` : ""}` : null,
+    link.corrects_id ? "Correction of an earlier sub-task" : null,
+    review
+      ? `Red team: ${review.text}${
+          link.review_status === "passed" && link.review_text ? " (minor notes)" : ""
+        }${link.review_text && (link.review_status === "flagged" || link.review_status === "passed") ? `\n${link.review_text}` : ""}`
+      : null,
   ]
     .filter(Boolean)
     .join("\n");

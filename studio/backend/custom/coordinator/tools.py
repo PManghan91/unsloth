@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Callable, Optional
+
+from custom.coordinator import turns
 
 logger = logging.getLogger(__name__)
 
@@ -49,20 +52,27 @@ and a terminal, and create files in a workspace all sub-tasks of this chat share
 this chat or other sub-tasks' answers, so its instructions must be complete on their own: the goal, the exact material it \
 needs (or include_user_message=true to pass the user's latest message word for word), earlier results it \
 builds on, and what the result should look like.
-3. Read each result and check it against the request. If one is wrong or incomplete, start a corrected \
-sub-task and say why.
+3. Read each result and check it against the request. Fix small problems yourself in your final answer \
+(drop or soften a wrong or doubtful claim). Redo a sub-task only when a required part is missing or wrong \
+and you cannot fix it by editing: call start_subtask with corrects=<its id>, at most once per sub-task.
 4. Finish with one reply that gives the combined result and says briefly what each sub-task did.
 
-Rules: answer directly, without sub-tasks, only for questions about the plan or about results you already \
+Rules: the user's own limits come first. If they say how many sub-tasks to use, or not to correct or redo \
+anything, follow that exactly, even when a review reports problems; fix what you can in your final answer \
+instead. Answer directly, without sub-tasks, only for questions about the plan or about results you already \
 have. Never summarise or shorten the user's material unless they ask; pass it on in full. If the user \
 stopped a sub-task, do not restart it unless they ask."""
 
 RED_TEAM_COORDINATOR_PROMPT = """\
-RED TEAM is on for this chat. A hidden red-teamer reviews every sub-task result before you see it; \
-its verdict comes with the result. If it reports real issues, start a corrected sub-task that says \
-exactly what to fix (at most 2 corrections per sub-task). If you judge a finding wrong, say why in your \
-final answer. Before your final answer, call review_draft with your complete draft answer, fix what it \
-finds, then give the final answer."""
+RED TEAM is on for this chat. A hidden red-teamer reviews every sub-task result before you see it; its \
+verdict comes with the result.
+- PASS, or PASS with minor notes: use the result. Handle notes in your final answer if they matter; never \
+start a sub-task for them.
+- MAJOR ISSUES: remove or correct the flagged claims yourself in your final answer. Redo the sub-task \
+(start_subtask with corrects=<id>) only if a required part is missing or wrong and editing cannot fix it, \
+and only if the user did not limit sub-tasks or corrections.
+If you judge a finding wrong, say why in your final answer. Before your final answer, call review_draft \
+once with your complete draft, fix what it finds, then give the final answer."""
 
 REVIEW_TOOL = {
     "type": "function",
@@ -99,6 +109,12 @@ TOOLS: list[dict] = [
                         "type": "boolean",
                         "description": "Append the user's latest message (with any attached document text) word for word, "
                         "so you don't have to copy it into the instructions.",
+                    },
+                    "corrects": {
+                        "type": "string",
+                        "description": "Only when redoing a sub-task: the id of the sub-task this one corrects. The earlier "
+                        "result and its review are passed on, and only the flagged parts get changed. At most one "
+                        "correction per sub-task.",
                     },
                 },
                 "required": ["title", "instructions"],
@@ -174,13 +190,16 @@ def _prepend_system(payload, text: str) -> None:
 
 
 def _remember_user_text(thread_id: str, messages) -> None:
+    """Keeps the user's latest message for include_user_message, and starts this turn's limits from it."""
     for m in reversed(messages):
         if m.role == "user":
+            text = _text_of(m.content)[:USER_TEXT_CHARS]
             with _last_user_lock:
                 _last_user_text.pop(thread_id, None)
-                _last_user_text[thread_id] = _text_of(m.content)[:USER_TEXT_CHARS]
+                _last_user_text[thread_id] = text
                 while len(_last_user_text) > _LAST_USER_KEEP:
                     _last_user_text.pop(next(iter(_last_user_text)))
+            turns.begin(thread_id, text)
             return
 
 
@@ -253,16 +272,50 @@ def tools_summary(tools_used) -> str:
 
 
 def _review_line(row: dict) -> str:
-    if row.get("review_status") == "passed":
-        return "Red-team review: PASS (no real issues found)."
-    return "Red-team review: ISSUES\n" + (row.get("review_text") or "")
+    from custom.coordinator.red_team import Review  # noqa: PLC0415
+
+    return Review(row.get("review_status") or "error", row.get("review_text") or "").as_tool_text()
 
 
 def _describe(row: dict) -> str:
-    return f"{row['id']} | {row['title']} | {row['status']}"
+    text = f"{row['id']} | {row['title']} | {row['status']}"
+    if row.get("corrects_id"):
+        text += f" | corrects {row['corrects_id']}"
+    return text
 
 
-def execute(
+CORRECTION_RESULT_CHARS = 20000
+
+
+def correction_brief(instructions: str, earlier: dict) -> str:
+    """What a correcting sub-task gets on top of the coordinator's instructions: the earlier result and
+    its review, and the rule to change only what was flagged (rewrites made things worse in testing)."""
+    result = (earlier.get("result") or "").strip()
+    if len(result) > CORRECTION_RESULT_CHARS:
+        result = result[:CORRECTION_RESULT_CHARS] + "\n[... cut]"
+    text = instructions.rstrip() + "\n\n--- This is a correction of an earlier attempt ---\n"
+    text += "The earlier result:\n<<<\n" + (result or "(none)") + "\n>>>\n"
+    findings = (earlier.get("review_text") or "").strip()
+    if findings:
+        text += "A review found these problems:\n<<<\n" + findings + "\n>>>\n"
+    text += (
+        "Keep everything that was not flagged word for word. Change only the flagged parts: correct them if web "
+        "search confirms the right fact, otherwise remove them. Do not add new facts, sources, citations, quotes "
+        "or links."
+    )
+    return text
+
+
+def execute(name: str, arguments: dict, *, thread_id: Optional[str] = None, **kwargs) -> str:
+    """Runs one coordinator tool call and writes it to the coordinator audit log."""
+    started = time.time()
+    arguments = arguments if isinstance(arguments, dict) else {}
+    result = _execute(name, arguments, thread_id = thread_id, **kwargs)
+    turns.audit(thread_id or "", name, arguments, result, started)
+    return result
+
+
+def _execute(
     name: str,
     arguments: dict,
     *,
@@ -273,7 +326,6 @@ def execute(
     red_teamer_factory: Optional[Callable[[], Any]] = None,
     session_for: Optional[Callable[[str], str]] = None,
 ) -> str:
-    arguments = arguments if isinstance(arguments, dict) else {}
     st = store or _store()
     if not thread_id or not st.is_coordinator(thread_id):
         return f"Error: {name} only works in a chat with Coordinator mode switched on."
@@ -299,8 +351,14 @@ def execute(
         draft = str(arguments.get("draft") or "").strip()
         if not draft:
             return "Error: review_draft needs your complete draft answer."
+        turn = turns.current(thread_id)
+        if turn.draft_reviewed:
+            return "Your draft was already reviewed for this message. Give your final answer now."
+        turn.draft_reviewed = True
         with _last_user_lock:
             request = _last_user_text.get(thread_id, "")
+        # The reviewer sees only the draft, so tell it what the coordinator did (e.g. "exactly one sub-task").
+        request = (request + "\n\n" + turn.summary()).strip()
         review = red_teamer().review(request, draft, kind = "the user's request to the coordinator",
                                      session_id = workspace(), cancel_event = cancel_event)
         return review.as_tool_text() + (
@@ -338,15 +396,30 @@ def execute(
                 instructions += "\n\n--- The user's message, word for word ---\n" + user_text
         if not instructions:
             return "Error: start_subtask needs instructions."
+        turn = turns.current(thread_id)
+        earlier, root = None, None
+        corrects = str(arguments.get("corrects") or "").strip()
+        if corrects:
+            earlier = st.get(corrects)
+            if earlier is None or earlier["parent_thread_id"] != thread_id:
+                return "Error: corrects must be the id of one of this chat's sub-tasks. Use list_subtasks to see the ids."
+            root = earlier.get("corrects_id") or earlier["id"]
+        refusal = turn.refuse_start(root)
+        if refusal:
+            return refusal
+        brief = correction_brief(instructions, earlier) if earlier is not None else instructions
         if runner_factory is None:
             from custom import state  # noqa: PLC0415
 
             runner_factory = state.runner
         try:
-            row = runner_factory().run(thread_id, title, instructions, parent_cancel = cancel_event)
+            row = runner_factory().run(thread_id, title, brief, parent_cancel = cancel_event)
         except Exception as exc:  # noqa: BLE001 - the coordinator should see why, not crash the reply
             logger.exception("studio-custom: start_subtask failed")
             return f"Error: the sub-task could not run ({type(exc).__name__}: {exc})."
+        turn.record_start(row["id"], row["title"], root)
+        if root is not None:
+            row = st.update(row["id"], corrects_id = root) or row
         head = f"Sub-task {row['id']} \"{row['title']}\": {row['status']}"
         if row.get("elapsed_s"):
             head += f" in {row['elapsed_s']:.0f}s"
@@ -359,8 +432,10 @@ def execute(
             )
             if st.red_team_on(thread_id) and not (cancel_event is not None and cancel_event.is_set()):
                 st.update(row["id"], review_status = "reviewing")
+                previous = (earlier or {}).get("review_text") if earlier is not None else None
                 review = red_teamer().review(instructions, row.get("result") or "", kind = "a sub-task's instructions",
-                                             session_id = workspace(), cancel_event = cancel_event)
+                                             session_id = workspace(), cancel_event = cancel_event,
+                                             previous_findings = previous)
                 st.update(row["id"], review_status = review.status, review_text = review.text or None)
                 text += "\n\n" + review.as_tool_text()
             return text

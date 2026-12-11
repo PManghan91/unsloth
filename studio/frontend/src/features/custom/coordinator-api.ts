@@ -17,6 +17,8 @@ export interface SubtaskLink {
   /** Red-team review of the result (task 6). */
   review_status: "reviewing" | "passed" | "flagged" | "error" | "cancelled" | null;
   review_text: string | null;
+  /** The sub-task this one corrects (coordinator redo), if any. */
+  corrects_id?: string | null;
   created_at: number;
   finished_at: number | null;
 }
